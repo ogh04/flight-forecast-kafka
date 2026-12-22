@@ -7,7 +7,8 @@
 2. The **filter** checks each message. Broken messages go to `flights.dead-letter` with the reason. Positions older than
    60 seconds are ignored. Good messages go to `flights.filtered`, and a very small version (time, aircraft id, on the
    ground or not) goes to the topic of its region.
-3. **Statistics**, **alerts** and **storage** read `flights.filtered`, each with its own consumer group.
+3. **Statistics**, **alerts** and **storage** read `flights.filtered`, each with its own consumer group. The **web server**
+   reads Neo4j and the last messages of three small topics.
 4. Each **federated client** reads only the topic of its region, builds 10-minute windows and saves them on its own disk.
 
 ## Topics
@@ -73,6 +74,29 @@ sequenceDiagram
 - If a client is slow, the round finishes after 2 minutes with at least 2 clients.
 - After a restart, the aggregator continues from the last global model.
 
-**Input** of the model: traffic now, trend, share of aircraft on the ground, and the local hour (as sine and cosine, so
-that 23:00 is close to 00:00). **Output**: will the traffic be above the usual level of this region one hour later? The
-usual level is the median of the region's own training data.
+## The model
+
+The answer is the **change** of traffic in the next hour, in per cent (as a logarithm). +10% means the same thing over
+Morocco (30 aircraft) and over the United States (1,400), so all the regions can learn together.
+
+| Input | Question |
+|---|---|
+| `usual_change` | What usually happens in the next hour? Average of the last 7 days |
+| `change_yesterday`, `change_last_week` | And yesterday? And on the same day last week? |
+| `level`, `level_yesterday`, `level_last_week` | Is there more traffic than usual now? |
+| `trend` | Did it grow faster than usual in the last 30 minutes? |
+| `noise` | Is this window different from the two before it? |
+
+It is a linear regression with one addition: a **price** for going far from the weights that it received. The same
+function does three jobs: one federated round (start from the shared model), a region that learns alone (start from zero),
+and the adaptation of the shared model to one region. This is close to FedProx (Li et al., 2020), solved exactly.
+
+**A new region** has a short memory: one, two or three days. In the study, the other regions train with the same short
+memory, so their model knows how to work for a beginner. In the live system there is one shared model, trained with the
+normal memory of 7 days.
+
+## The web page
+
+`GET /api/live` gives the aircraft in the air, the last 24 hours and the forecasts. `GET /api/stream` sends a small event
+(server-sent events) each time a new picture of the sky is complete, then the page asks for `/api/live` again. Without a
+server the page plays the recorded day from `web/data`.
