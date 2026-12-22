@@ -1,178 +1,78 @@
-# Flight Analytics Platform — Architecture Documentation
+# Architecture
 
-## 1. Global Architecture
+## The path of one flight
 
-```mermaid
-flowchart TD
-    A[OpenSky API<br/>Real-time Flight Data] --> B[Kafka Producer<br/>producer.py]
+1. The **producer** asks OpenSky for all the aircraft (`/states/all`). It sends one message per aircraft to
+   `flights.raw`, then one "end of snapshot" marker on each partition.
+2. The **filter** checks each message. Broken messages go to `flights.dead-letter` with the reason. Positions older than
+   60 seconds are ignored. Good messages go to `flights.filtered`, and a very small version (time, aircraft id, on the
+   ground or not) goes to the topic of its region.
+3. **Statistics**, **alerts** and **storage** read `flights.filtered`, each with its own consumer group.
+4. Each **federated client** reads only the topic of its region, builds 10-minute windows and saves them on its own disk.
 
-    B --> C[Kafka Topic<br/>flights.raw]
+## Topics
 
-    C --> D1[Basic Consumer<br/>flight_consumer.py]
-    C --> D2[Analytics Consumer<br/>analytics_consumer.py]
-    C --> D3[Alert Consumer<br/>alert_consumer.py]
-    C --> D4[Filter Consumer<br/>filter_consumer.py]
+| Topic | Partitions | Kept | Content |
+|---|---|---|---|
+| `flights.raw` | 3 | 6 hours | Everything from OpenSky |
+| `flights.filtered` | 3 | 6 hours | Valid flights with a recent position |
+| `flights.region.<name>` | 1 | 6 hours | Minimum data for one federated client |
+| `flights.dead-letter` | 1 | 7 days | Broken messages, with the reason in a header |
+| `flights.analytics` | 1 | 7 days | One line of statistics per snapshot |
+| `flights.alerts` | 1 | 7 days | Emergency codes, very fast descents, low and fast |
+| `fl.local.models` | 1 | 7 days | Weights sent by the clients |
+| `fl.global.model` | 1 | last one | The global model (compacted topic) |
+| `fl.predictions` | 1 | 7 days | One prediction per region and window |
 
-    D2 --> E1[Kafka Topic<br/>flights.analytics]
-    D3 --> E2[Kafka Topic<br/>flights.alerts]
-    D4 --> E3[Kafka Topic<br/>flights.filtered]
+## Decisions
 
-    E3 --> F[Neo4j Consumer<br/>neo4j_consumer.py]
-    F --> G[Neo4j Graph Database]
+**Why the aircraft id is the key.** Kafka guarantees the order only inside one partition. With this key, all the
+messages of one aircraft are in the same partition, so its positions stay in order.
 
-    G --> H[Streamlit Dashboard<br/>dashboard.py]
+**Why end-of-snapshot markers.** A consumer reads three partitions at different speeds. Without markers, a slow
+partition looks like a drop in traffic. A snapshot is counted only when the markers of all the partitions have arrived.
 
-    E3 --> I1[Federated Client 1<br/>Europe]
-    E3 --> I2[Federated Client 2<br/>America]
-    E3 --> I3[Federated Client 3<br/>Africa / Middle East]
+**What happens after a crash.** Each program commits its offset after the work, not before. So a message can be
+processed twice, but never lost ("at least once"). Every step accepts duplicates: flights are grouped by aircraft id,
+Neo4j uses `MERGE`, windows are saved by start time. A program that keeps an open window in memory commits only up to
+the beginning of that window. A crashed program is replaced after 10 seconds.
 
-    I1 --> J[Kafka Topic<br/>fl.local.models]
-    I2 --> J
-    I3 --> J
+**Why the traffic is an average.** The first version counted messages, so asking OpenSky twice as often doubled the
+traffic. The average number of aircraft in the air per snapshot does not depend on that.
 
-    J --> K[Federated Aggregator<br/>FedAvg]
-    K --> L[Kafka Topic<br/>fl.global.model]
-
-    L --> I1
-    L --> I2
-    L --> I3
-
-    L --> M[Evaluation Module]
-    G --> M
-    M --> N[Evaluation Results<br/>fl_evaluation_results.json]
-    N --> H
-```
-
----
-
-## 2. Kafka Topics Pipeline
+## Neo4j
 
 ```mermaid
 flowchart LR
-    A[producer.py] --> B[flights.raw]
-
-    B --> C[flight_consumer.py]
-    B --> D[analytics_consumer.py]
-    B --> E[alert_consumer.py]
-    B --> F[filter_consumer.py]
-
-    D --> G[flights.analytics]
-    E --> H[flights.alerts]
-    F --> I[flights.filtered]
-
-    I --> J[neo4j_consumer.py]
-    I --> K[Federated Learning Clients]
-
-    K --> L[fl.local.models]
-    L --> M[model_aggregator.py]
-    M --> N[fl.global.model]
+    A[Aircraft: last known state] -- ORIGIN_FROM --> C[Country]
+    A -- HAS_EVENT --> E[FlightEvent: one position, kept 2 hours]
+    T[TrafficSnapshot: statistics of one moment]
 ```
 
----
+`FlightEvent` is stored only over Morocco, Spain, France, Germany and the United Kingdom, to keep the database small.
 
-## 3. Federated Learning Architecture
+## Federated learning
 
 ```mermaid
-flowchart TD
-    A[Kafka Topic<br/>flights.filtered] --> B1[Client 1<br/>Europe]
-    A --> B2[Client 2<br/>America]
-    A --> B3[Client 3<br/>Africa / Middle East]
-
-    B1 --> C1[Local Traffic Windows]
-    B2 --> C2[Local Traffic Windows]
-    B3 --> C3[Local Traffic Windows]
-
-    C1 --> D1[Local Model Training<br/>Logistic Regression]
-    C2 --> D2[Local Model Training<br/>Logistic Regression]
-    C3 --> D3[Local Model Training<br/>Logistic Regression]
-
-    D1 --> E[Kafka Topic<br/>fl.local.models]
-    D2 --> E
-    D3 --> E
-
-    E --> F[Global Aggregator<br/>FedAvg]
-
-    F --> G[Kafka Topic<br/>fl.global.model]
-
-    G --> B1
-    G --> B2
-    G --> B3
-
-    G --> H[Evaluation<br/>Federated vs Centralized]
+sequenceDiagram
+    participant S as Aggregator
+    participant E as Europe
+    participant A as America
+    participant M as Africa / Middle East
+    S->>E: global model, id 7
+    S->>A: global model, id 7
+    S->>M: global model, id 7
+    E->>S: weights made from 7
+    A->>S: weights made from 7
+    M->>S: weights made from 7
+    Note over S: average, weighted by the number of samples
+    S->>E: global model, id 8
 ```
 
----
+- An update made from an old model, or a second update from the same client, is refused.
+- If a client is slow, the round finishes after 2 minutes with at least 2 clients.
+- After a restart, the aggregator continues from the last global model.
 
-## 4. Architecture Explanation
-
-L’architecture proposée repose sur Apache Kafka comme système de messagerie central. Les données de trafic aérien sont collectées en temps réel depuis l’API OpenSky par un producteur Kafka, puis publiées dans le topic `flights.raw`.
-
-Plusieurs consommateurs Kafka traitent ensuite ces données selon des responsabilités distinctes :
-
-- affichage en temps réel ;
-- analyse statistique ;
-- détection d’alertes ;
-- filtrage et nettoyage des données ;
-- stockage dans une base NoSQL Neo4j ;
-- apprentissage fédéré.
-
-Les données nettoyées sont publiées dans le topic `flights.filtered`, puis exploitées par deux composants principaux : un consommateur de stockage qui insère les événements dans Neo4j sous forme de graphe, et des clients d’apprentissage fédéré qui entraînent localement des modèles de prédiction de densité du trafic aérien.
-
-Dans la partie Federated Learning, chaque client régional construit localement des fenêtres temporelles de trafic et entraîne un modèle de régression logistique. Les données brutes ne sont jamais envoyées au serveur central. Seuls les paramètres du modèle local sont publiés dans le topic `fl.local.models`.
-
-L’agrégateur applique ensuite la méthode FedAvg afin de produire un modèle global, publié dans le topic `fl.global.model`.
-
----
-
-## 5. Kafka Topics
-
-| Topic | Rôle |
-|---|---|
-| `flights.raw` | Données brutes reçues depuis OpenSky API |
-| `flights.filtered` | Données nettoyées et validées |
-| `flights.analytics` | Résultats analytiques en temps réel |
-| `flights.alerts` | Alertes générées à partir des règles métier |
-| `fl.local.models` | Paramètres des modèles locaux envoyés par les clients fédérés |
-| `fl.global.model` | Modèle global agrégé par FedAvg |
-
----
-
-## 6. Neo4j Graph Model
-
-```mermaid
-flowchart LR
-    A[Aircraft<br/>icao24] -->|ORIGIN_FROM| B[Country<br/>name]
-    A -->|HAS_EVENT| C[FlightEvent<br/>position, altitude, speed, timestamp]
-```
-
-Neo4j est utilisé pour représenter les relations entre les avions, leurs pays d’origine et les événements de vol collectés en temps réel.
-
----
-
-## 7. Federated Learning Workflow
-
-1. Chaque client régional consomme les données nettoyées depuis `flights.filtered`.
-2. Chaque client construit localement des fenêtres temporelles de trafic.
-3. Chaque client entraîne localement un modèle de prédiction de densité du trafic aérien.
-4. Les données restent locales.
-5. Seuls les paramètres du modèle local sont envoyés dans `fl.local.models`.
-6. L’agrégateur applique FedAvg.
-7. Le modèle global est publié dans `fl.global.model`.
-8. Les clients peuvent récupérer le modèle global pour améliorer les cycles suivants.
-
----
-
-## 8. Evaluation
-
-L’évaluation compare :
-
-- le modèle global fédéré ;
-- un modèle centralisé classique entraîné sur les données historiques stockées dans Neo4j.
-
-Les résultats sont sauvegardés dans :
-
-```text
-results/fl_evaluation_results.json
-```
-
-Ces résultats sont ensuite affichés dans le tableau de bord Streamlit.
+**Input** of the model: traffic now, trend, share of aircraft on the ground, and the local hour (as sine and cosine, so
+that 23:00 is close to 00:00). **Output**: will the traffic be above the usual level of this region one hour later? The
+usual level is the median of the region's own training data.

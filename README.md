@@ -1,574 +1,96 @@
-# Real-Time Flight Traffic Analytics Platform using Apache Kafka and Federated Learning
+# Real-time flight traffic with Kafka and federated learning
 
-## 1. Project Overview
+This platform follows every aircraft in the sky in real time, stores the traffic in a graph database, raises alerts, and
+trains a model that answers one question: **one hour from now, will this region be busier than usual?**
+Three regional clients train it together, and they share only model weights, never their data.
 
-This project is a real-time Big Data streaming platform for flight traffic analysis.  
-It uses **Apache Kafka** as the central messaging system to collect, distribute, process, analyze, store, visualize, and exploit real-time flight data.
+University project (Big Data module, 2025/2026) by **Omar Ghilan**.
+Second version, December 2026: reliability, honest evaluation, tests. See [what changed](#what-changed-in-version-2).
 
-The system collects live aircraft data from the **OpenSky Network API**, sends it to Kafka through a producer, processes it using multiple Kafka consumers, stores clean data in **Neo4j**, visualizes results using **Streamlit**, and implements an advanced **Federated Learning** workflow for real-time air traffic density prediction.
+```mermaid
+flowchart LR
+    A[OpenSky API] --> B[Producer] --> R([flights.raw]) --> F[Filter]
+    F --> V([flights.filtered]) --> S[Statistics] & L[Alerts] & N[Storage]
+    N --> G[(Neo4j)] --> D[Dashboard]
+    F -. broken messages .-> X([dead letter])
+    F --> P([one topic per region]) --> C[3 federated clients]
+    C -- weights --> M[Aggregator] -- global model --> C
+    C -- predictions --> D
+```
 
----
+More details: [docs/architecture.md](docs/architecture.md).
 
-## 2. Academic Context
+## Run it
 
-This project was developed for the Big Data module under the topic:
+You need Docker with about 4 GB of memory.
 
-**Traitement de données en temps réel avec Apache Kafka**
+```bash
+cp .env.example .env          # then write a password in .env
+docker compose up -d --build
+docker compose run --rm smoke-test
+```
 
-The project covers both:
+- Dashboard: http://localhost:8501
+- Neo4j: http://localhost:7474 (user `neo4j`, your password)
+- Logs of one program: `docker compose logs -f client-europe`
+- Look inside a topic: `docker compose run --rm filter python -m src.consumers.flight_consumer flights.alerts`
+- Stop: `docker compose down` (the data is kept)
 
-- the main objective: real-time data collection, Kafka streaming, consumers, filtering, analysis, visualization, and NoSQL storage;
-- the advanced optional objective: intelligent real-time air traffic prediction using Apache Kafka and Federated Learning.
+A free [OpenSky account](https://opensky-network.org) is optional but useful: one picture of the sky every 90 seconds
+instead of every 15 minutes.
 
----
+The clients start to learn after about 9 hours of data. After several days, measure the result:
 
-## 3. Main Objective
+```bash
+docker compose run --rm evaluate
+```
 
-The main goal is to build a real-time streaming architecture using Apache Kafka.
+## Technologies
 
-The system:
+| Part | Choice | Why |
+|---|---|---|
+| Streaming | Apache Kafka 4 (KRaft) | Many programs read the same data at their own speed, and can restart without losing it |
+| Client library | confluent-kafka | Maintained, fast, idempotent producer |
+| Storage | Neo4j 5 | Graph of aircraft, countries and positions |
+| Model | Logistic regression in NumPy, FedAvg | Small enough to explain every line |
+| Dashboard | Streamlit | Python only |
+| Quality | pytest, ruff, GitHub Actions, Docker Compose | One command to test, one command to start |
 
-1. Collects real-time flight data from OpenSky API.
-2. Sends the data to Kafka through a producer.
-3. Publishes raw data to a Kafka topic.
-4. Consumes the data with multiple consumers.
-5. Performs real-time analytics, filtering, alerting, and visualization.
-6. Stores clean flight events in Neo4j as a graph database.
+## How we know that it works
 
----
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
 
-## 4. Advanced Objective
+The main test starts the real programs, sends 130 snapshots, **kills** the filter, the statistics and one client at the
+worst moment, and then checks that each region has exactly the right number of aircraft in every 10-minute window.
 
-The advanced objective is to design an intelligent real-time air traffic prediction system based on:
+The evaluation is built to be hard to fool:
 
-- Apache Kafka;
-- multiple local clients;
-- Federated Learning;
-- model aggregation;
-- global model generation.
+- train on the past, test on the future, with a gap of one hour between them;
+- balanced accuracy, because always answering "busy" must give 50%, not 90%;
+- comparison with a centralized model and with two simple rules. If "same as now" does better, the model is useless;
+- no score at all if there is too little data or only one class.
 
-Each client processes its regional data locally and trains a local machine learning model.  
-The raw data is not sent to the central server. Only model parameters are sent through Kafka.
+**No score is published yet.** It will be added after several days of real data.
 
-The global model is created using the **FedAvg** aggregation method.
+## What changed in version 2
 
----
-
-## 5. Technologies Used
-
-| Technology | Role |
+| Problem in version 1 | Now |
 |---|---|
-| Python | Main programming language |
-| Apache Kafka | Real-time messaging system |
-| Zookeeper | Kafka coordination |
-| Docker | Containerization |
-| OpenSky API | Real-time flight data source |
-| Neo4j | NoSQL graph database |
-| Streamlit | Dashboard and visualization |
-| NumPy | Machine learning computations |
-| Kafka-Python | Kafka producer and consumer implementation |
-
----
-
-## 6. Global Architecture
-
-```text
-OpenSky API
-   ↓
-Kafka Producer
-   ↓
-Kafka Topic: flights.raw
-   ↓
-Multiple Kafka Consumers
-   ├── Basic Consumer
-   ├── Analytics Consumer
-   ├── Alert Consumer
-   ├── Filter Consumer
-   ↓
-Kafka Topic: flights.filtered
-   ↓
-Neo4j Consumer
-   ↓
-Neo4j Graph Database
-   ↓
-Streamlit Dashboard
-
-Federated Learning:
-flights.filtered
-   ↓
-Regional FL Clients
-   ↓
-fl.local.models
-   ↓
-FedAvg Aggregator
-   ↓
-fl.global.model
-```
-
-For detailed diagrams, see:
-
-```text
-docs/architecture.md
-```
-
----
-
-## 7. Kafka Topics
-
-| Topic | Description |
-|---|---|
-| `flights.raw` | Raw flight data received from OpenSky API |
-| `flights.filtered` | Clean and validated flight data |
-| `flights.analytics` | Real-time analytical results |
-| `flights.alerts` | Real-time alert events |
-| `fl.local.models` | Local model parameters sent by federated clients |
-| `fl.global.model` | Global model generated by the aggregator |
-
----
-
-## 8. Project Structure
-
-```text
-flight-fl-project/
-│
-├── docker-compose.yml
-├── README.md
-│
-├── docs/
-│   └── architecture.md
-│
-├── results/
-│   └── fl_evaluation_results.json
-│
-├── src/
-│   ├── producers/
-│   │   └── flight_producer.py
-│   │
-│   ├── consumers/
-│   │   ├── flight_consumer.py
-│   │   ├── analytics_consumer.py
-│   │   ├── alert_consumer.py
-│   │   ├── filter_consumer.py
-│   │   └── neo4j_consumer.py
-│   │
-│   ├── db/
-│   │   └── neo4j_handler.py
-│   │
-│   └── fl/
-│       ├── model_utils.py
-│       │
-│       ├── client/
-│       │   └── local_trainer.py
-│       │
-│       ├── server/
-│       │   └── model_aggregator.py
-│       │
-│       └── evaluation/
-│           └── evaluate_models.py
-│
-└── visualization/
-    └── dashboard.py
-```
-
----
-
-## 9. Docker Services
-
-The project uses Docker Compose to run:
-
-- Kafka
-- Zookeeper
-- Neo4j
-
-Start all services:
-
-```bash
-docker compose up -d
-```
-
-Check running containers:
-
-```bash
-docker ps
-```
-
-Expected containers:
-
-```text
-kafka
-zookeeper
-neo4j
-```
-
-Neo4j browser:
-
-```text
-http://127.0.0.1:7474
-```
-
-Default login:
-
-```text
-Username: neo4j
-Password: password123
-```
-
----
-
-## 10. Kafka Topic Creation
-
-Create Kafka topics:
-
-```bash
-docker exec -it kafka kafka-topics --create --topic flights.raw --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
-```
-
-```bash
-docker exec -it kafka kafka-topics --create --topic flights.filtered --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
-```
-
-```bash
-docker exec -it kafka kafka-topics --create --topic flights.analytics --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
-```
-
-```bash
-docker exec -it kafka kafka-topics --create --topic flights.alerts --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
-```
-
-```bash
-docker exec -it kafka kafka-topics --create --topic fl.local.models --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
-```
-
-```bash
-docker exec -it kafka kafka-topics --create --topic fl.global.model --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
-```
-
-List topics:
-
-```bash
-docker exec -it kafka kafka-topics --list --bootstrap-server localhost:9092
-```
-
----
-
-## 11. How to Run the Main Pipeline
-
-Open separate terminals.
-
-### Terminal 1 — Producer
-
-```bash
-python src/producers/producer.py
-```
-
-This collects real-time flight data from OpenSky API and sends it to:
-
-```text
-flights.raw
-```
-
-If the API is temporarily unavailable, the producer uses generated sample data as fallback.
-
----
-
-### Terminal 2 — Filter Consumer
-
-```bash
-python src/consumers/filter_consumer.py
-```
-
-This reads from:
-
-```text
-flights.raw
-```
-
-and sends clean data to:
-
-```text
-flights.filtered
-```
-
----
-
-### Terminal 3 — Neo4j Consumer
-
-```bash
-python -m src.consumers.neo4j_consumer
-```
-
-This reads clean data from:
-
-```text
-flights.filtered
-```
-
-and stores it in Neo4j.
-
----
-
-### Terminal 4 — Dashboard
-
-```bash
-streamlit run visualization/dashboard.py
-```
-
-Open:
-
-```text
-http://127.0.0.1:8501
-```
-
----
-
-## 12. Optional Consumers
-
-### Basic Consumer
-
-```bash
-python src/consumers/flight_consumer.py Consumer1
-```
-
-### Analytics Consumer
-
-```bash
-python src/consumers/analytics_consumer.py
-```
-
-This sends analytics to:
-
-```text
-flights.analytics
-```
-
-### Alert Consumer
-
-```bash
-python src/consumers/alert_consumer.py
-```
-
-This sends alerts to:
-
-```text
-flights.alerts
-```
-
----
-
-## 13. Neo4j Graph Model
-
-The Neo4j graph model contains:
-
-```text
-Aircraft
-Country
-FlightEvent
-```
-
-Relationships:
-
-```text
-(Aircraft)-[:ORIGIN_FROM]->(Country)
-(Aircraft)-[:HAS_EVENT]->(FlightEvent)
-```
-
-Useful Neo4j queries:
-
-```cypher
-MATCH (n) RETURN n LIMIT 25;
-```
-
-```cypher
-MATCH (e:FlightEvent)
-RETURN count(e) AS total_events;
-```
-
-```cypher
-MATCH (e:FlightEvent)
-RETURN e.origin_country AS country, count(e) AS total_events
-ORDER BY total_events DESC
-LIMIT 10;
-```
-
-```cypher
-MATCH (e:FlightEvent)
-RETURN e.callsign AS callsign, e.velocity AS speed
-ORDER BY speed DESC
-LIMIT 10;
-```
-
----
-
-## 14. Federated Learning
-
-The Federated Learning module predicts:
-
-```text
-Air Traffic Density
-```
-
-Model output:
-
-```text
-0 = Low / Normal Traffic
-1 = High Traffic
-```
-
-Each client represents a region:
-
-| Client | Region |
-|---|---|
-| client_1 | Europe |
-| client_2 | America |
-| client_3 | Africa / Middle East |
-
-Each client:
-
-1. reads clean flight data from `flights.filtered`;
-2. builds local traffic windows;
-3. extracts traffic statistics;
-4. trains a local Logistic Regression model;
-5. sends only model parameters to Kafka topic `fl.local.models`.
-
-The aggregator:
-
-1. reads local model parameters from `fl.local.models`;
-2. applies FedAvg;
-3. publishes the global model to `fl.global.model`.
-
----
-
-## 15. Run Federated Learning
-
-Make sure the producer and filter consumer are running first.
-
-### Terminal 1 — Aggregator
-
-```bash
-python -m src.fl.server.model_aggregator 3
-```
-
-### Terminal 2 — Europe Client
-
-```bash
-python -m src.fl.client.local_trainer client_1 europe 10 2
-```
-
-### Terminal 3 — America Client
-
-```bash
-python -m src.fl.client.local_trainer client_2 america 10 2
-```
-
-### Terminal 4 — Africa / Middle East Client
-
-```bash
-python -m src.fl.client.local_trainer client_3 africa_middle_east 10 2
-```
-
-Expected result:
-
-```text
-GLOBAL TRAFFIC MODEL UPDATED
-Aggregation method: FedAvg
-Sent to Kafka topic: fl.global.model
-```
-
-For a stronger training run:
-
-```bash
-python -m src.fl.client.local_trainer client_1 europe 30 20
-```
-
-```bash
-python -m src.fl.client.local_trainer client_2 america 30 20
-```
-
-```bash
-python -m src.fl.client.local_trainer client_3 africa_middle_east 30 20
-```
-
----
-
-## 16. Model Evaluation
-
-The evaluation compares:
-
-- Federated Global Model
-- Centralized Classical Model
-
-Run:
-
-```bash
-python -m src.fl.evaluation.evaluate_models --window-seconds 30
-```
-
-If there are not enough windows, use:
-
-```bash
-python -m src.fl.evaluation.evaluate_models --window-seconds 10
-```
-
-Evaluation results are stored in:
-
-```text
-results/fl_evaluation_results.json
-```
-
-The results are also displayed in the Streamlit dashboard.
-
----
-
-## 17. Dashboard Features
-
-The dashboard displays:
-
-- total flight events;
-- total aircraft;
-- total countries;
-- average speed;
-- average altitude;
-- data source distribution;
-- top countries;
-- top aircraft;
-- fastest flights;
-- highest altitude flights;
-- latest flight positions map;
-- latest stored events;
-- Federated Learning evaluation results.
-
----
-
-## 18. Main Results
-
-The system successfully demonstrates:
-
-1. real-time data collection from OpenSky API;
-2. Kafka-based streaming architecture;
-3. multiple Kafka consumers;
-4. real-time filtering and analytics;
-5. alert detection;
-6. graph storage using Neo4j;
-7. dashboard visualization;
-8. Federated Learning with multiple clients;
-9. FedAvg aggregation;
-10. comparison between federated and centralized learning.
-
----
-
-## 19. Limitations
-
-- OpenSky API can sometimes fail or rate-limit requests.
-- The fallback sample generator is used only to keep the pipeline running.
-- The Federated Learning model is educational and simplified.
-- Reliable evaluation requires enough stored historical data and enough traffic windows.
-- The model predicts traffic density level, not flight delays or exact aircraft trajectories.
-
----
-
-## 20. Conclusion
-
-This project implements a complete real-time Big Data pipeline using Apache Kafka.  
-It demonstrates streaming ingestion, real-time processing, filtering, analytics, NoSQL graph storage, visualization, and an advanced Federated Learning workflow for real-time air traffic density prediction.
-
-The project shows how Kafka can be used as a central messaging system to build scalable, modular, and intelligent real-time data processing architectures.
+| 20 to 50 random aircraft per request, so "traffic" was the size of a random sample | Every aircraft, and traffic is the average number in the air per snapshot |
+| Invented flights when the API was down, mixed with the real ones | Nothing is published: a gap is honest |
+| Three updates from one client counted as three clients | Rounds: one update per client, all from the same model, with a quorum and a time limit |
+| Scores from 0% to 100%, measured on about 11 windows per area | The evaluation described above |
+| An unknown altitude became 0 m and raised an alert | Unknown stays unknown |
+| No key, automatic commit: a crash could lose messages | Key = aircraft, commit after the work, dead-letter topic, crash test |
+| Password in the code, ZooKeeper, no tests | `.env` file, KRaft, automatic tests |
+
+## Limits
+
+- The federation is a **simulation**: all the flights pass through one Kafka server before they are split by region.
+  In a real project each region would have its own server. There is no differential privacy or secure aggregation.
+- One Kafka server and no encryption: fine for a demonstration on one computer, not for production.
+- OpenSky depends on volunteers' antennas. Areas with few antennas (oceans, part of Africa) are under-counted.
+- OpenSky data is for research and non-commercial use. Read their terms before any other use.
