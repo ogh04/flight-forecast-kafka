@@ -101,6 +101,7 @@ def main() -> None:
             "refused_days": sorted({datetime.fromtimestamp(s, UTC).date().isoformat() for s in broken}),
             "forecasts": int(sum(len(test) for test in future.values())),
             "mean": {m: round(float(np.mean([row[m] for row in rows])), 2) for m in methods},
+            "regions_where_adapted_wins": sum(row["adapted"] < row["best_rule"] for row in rows),
             "adapted_minus_usual_change": interval(by_day["adapted"], by_day["usual_change"], by_day["real"]),
             "adapted_minus_alone": interval(by_day["adapted"], by_day["alone"], by_day["real"]),
             "shared_minus_alone": interval(by_day["shared"], by_day["alone"], by_day["real"]),

@@ -194,6 +194,12 @@ def test_no_score_with_too_little_data():
     assert evaluate({region: {} for region in FL_REGIONS})["regions"]["europe"]["status"] == "refused"
 
 
+def test_no_score_when_only_the_training_is_too_short():
+    windows = {region: daily_cycle(region, days=5) for region in FL_REGIONS}
+    report = evaluate(windows, test_from=2 * 86_400)  # one day to learn, three days to test
+    assert {r["status"] for r in report["regions"].values()} == {"refused"}
+
+
 def test_the_model_learns_a_daily_cycle():
     """Synthetic traffic: this proves that the code can learn, not that real traffic is predictable."""
     report = evaluate({region: daily_cycle(region, days=14, noise=0.03) for region in FL_REGIONS})
