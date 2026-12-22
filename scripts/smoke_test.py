@@ -60,7 +60,8 @@ def check_learning() -> str:
     (model,) = read_last(GLOBAL_MODEL, 1) or [None]
     assert model, "no global model, is the aggregator running?"
     if model["round"] == 0:
-        hours = (settings.min_train_samples + settings.horizon_windows) * settings.window_seconds / 3600
+        # One day of history for the inputs, then enough examples.
+        hours = 24 + (settings.min_train_samples + settings.horizon_windows) * settings.window_seconds / 3600
         return f"round 0, normal during the first {hours:.0f} hours"
     return f"round {model['round']}, clients: {model['clients']}"
 

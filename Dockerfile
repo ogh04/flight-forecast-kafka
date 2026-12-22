@@ -9,7 +9,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src ./src
 COPY scripts ./scripts
-COPY visualization ./visualization
+COPY web ./web
 
 # The programs do not run as root. These folders receive the volumes.
 RUN useradd --create-home app \

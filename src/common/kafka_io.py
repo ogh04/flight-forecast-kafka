@@ -4,8 +4,9 @@ import json
 import logging
 import signal
 import threading
+from collections.abc import Iterator
 
-from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaException, Producer, TopicPartition
+from confluent_kafka import OFFSET_BEGINNING, OFFSET_END, Consumer, KafkaException, Producer, TopicPartition
 
 from src.config.settings import settings
 
@@ -162,5 +163,16 @@ def read_last(topic: str, count: int) -> list[dict]:
             return []
         consumer.assign([TopicPartition(topic, 0, high - available)])
         return _values(poll_batch(consumer, size=available, timeout=3.0))
+    finally:
+        consumer.close()
+
+
+def follow(topic: str) -> Iterator[dict | None]:
+    """The new messages of a one-partition topic, for ever. None when nothing came for one second."""
+    consumer = _consumer_without_group()
+    try:
+        consumer.assign([TopicPartition(topic, 0, OFFSET_END)])
+        while True:
+            yield from _values(poll_batch(consumer, size=1)) or [None]
     finally:
         consumer.close()

@@ -136,10 +136,11 @@ services:
     command: python -m src.fl.server.model_aggregator
     environment: *use-kafka
 
-  dashboard:
+  # The web page and its API.
+  web:
     <<: *app
-    command: streamlit run visualization/dashboard.py --server.address=0.0.0.0 --server.headless=true --browser.gatherUsageStats=false
-    ports: ["127.0.0.1:8501:8501"]
+    command: uvicorn src.api.app:app --host 0.0.0.0 --port 8000
+    ports: ["127.0.0.1:8000:8000"]
     environment:
       <<: [*use-kafka, *use-neo4j]
     volumes: ["results:/app/results:ro"]
