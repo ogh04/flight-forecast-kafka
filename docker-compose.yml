@@ -1,36 +1,176 @@
+# Start everything: docker compose up -d --build
+# Every port is open only on this computer (127.0.0.1), because Kafka has no password here.
+
+x-app: &app
+  build: .
+  image: flight-fl-project
+  restart: unless-stopped
+  depends_on: &after-topics
+    topics:
+      condition: service_completed_successfully
+
+x-kafka: &use-kafka
+  KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+
+# Only the programs that use the database receive its password.
+x-neo4j: &use-neo4j
+  NEO4J_URI: bolt://neo4j:7687
+  NEO4J_PASSWORD: ${NEO4J_PASSWORD:?Write NEO4J_PASSWORD in the .env file}
+
 services:
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.6.1
-    container_name: zookeeper
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-    ports:
-      - "2181:2181"
-
   kafka:
-    image: confluentinc/cp-kafka:7.6.1
-    container_name: kafka
-    depends_on:
-      - zookeeper
-    ports:
-      - "9092:9092"
-      - "29092:29092"
+    image: apache/kafka:4.4.0
+    restart: unless-stopped
+    ports: ["127.0.0.1:9092:9092"]
+    volumes: ["kafka-data:/var/lib/kafka/data"]
     environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-
-      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
-      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-
+      # KRaft: this server is the broker and the controller. ZooKeeper does not exist any more.
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # Two doors: 19092 for the containers, 9092 for programs started on your computer.
+      KAFKA_LISTENERS: CONTROLLER://:29093,INSIDE://:19092,OUTSIDE://:9092
+      KAFKA_ADVERTISED_LISTENERS: INSIDE://kafka:19092,OUTSIDE://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INSIDE:PLAINTEXT,OUTSIDE:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INSIDE
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false" # a wrong topic name must be an error
+      # Only one server, so only one copy of the internal topics.
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
 
   neo4j:
-    image: neo4j:5
-    container_name: neo4j
-    ports:
-      - "7474:7474"
-      - "7687:7687"
+    image: neo4j:5.26
+    restart: unless-stopped
+    ports: ["127.0.0.1:7474:7474", "127.0.0.1:7687:7687"]
+    volumes: ["neo4j-data:/data"]
     environment:
-      NEO4J_AUTH: neo4j/password123
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?Write NEO4J_PASSWORD in the .env file}
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1'"]
+      interval: 15s
+      timeout: 15s
+      retries: 10
+      start_period: 30s
+
+  topics:
+    <<: *app
+    command: python -m scripts.create_topics
+    restart: "no"
+    environment: *use-kafka
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  producer:
+    <<: *app
+    command: python -m src.producers.flight_producer
+    environment:
+      <<: *use-kafka
+      OPENSKY_CLIENT_ID: ${OPENSKY_CLIENT_ID:-}
+      OPENSKY_CLIENT_SECRET: ${OPENSKY_CLIENT_SECRET:-}
+      POLL_SECONDS: ${POLL_SECONDS:-0}
+
+  filter:
+    <<: *app
+    command: python -m src.consumers.filter_consumer
+    environment: *use-kafka
+
+  analytics:
+    <<: *app
+    command: python -m src.consumers.analytics_consumer
+    environment: *use-kafka
+
+  alerts:
+    <<: *app
+    command: python -m src.consumers.alert_consumer
+    environment: *use-kafka
+
+  storage:
+    <<: *app
+    command: python -m src.consumers.neo4j_consumer
+    environment:
+      <<: [*use-kafka, *use-neo4j]
+    depends_on: &after-topics-and-neo4j
+      <<: *after-topics
+      neo4j:
+        condition: service_healthy
+
+  # Three federated clients. Each one has its own disk and cannot see the data of the others.
+  client-europe:
+    <<: *app
+    command: python -m src.fl.client.local_trainer europe
+    environment: *use-kafka
+    volumes: ["europe-data:/app/data/clients/europe"]
+
+  client-america:
+    <<: *app
+    command: python -m src.fl.client.local_trainer america
+    environment: *use-kafka
+    volumes: ["america-data:/app/data/clients/america"]
+
+  client-africa-middle-east:
+    <<: *app
+    command: python -m src.fl.client.local_trainer africa_middle_east
+    environment: *use-kafka
+    volumes: ["africa-middle-east-data:/app/data/clients/africa_middle_east"]
+
+  aggregator:
+    <<: *app
+    command: python -m src.fl.server.model_aggregator
+    environment: *use-kafka
+
+  dashboard:
+    <<: *app
+    command: streamlit run visualization/dashboard.py --server.address=0.0.0.0 --server.headless=true --browser.gatherUsageStats=false
+    ports: ["127.0.0.1:8501:8501"]
+    environment:
+      <<: [*use-kafka, *use-neo4j]
+    volumes: ["results:/app/results:ro"]
+    depends_on: *after-topics-and-neo4j
+
+  # Tools, started only when you ask: docker compose run --rm evaluate
+  evaluate:
+    <<: *app
+    profiles: [tools]
+    command: python -m src.fl.evaluation.evaluate_models
+    restart: "no"
+    depends_on: []
+    volumes:
+      - europe-data:/app/data/clients/europe:ro
+      - america-data:/app/data/clients/america:ro
+      - africa-middle-east-data:/app/data/clients/africa_middle_east:ro
+      - results:/app/results
+
+  smoke-test:
+    <<: *app
+    profiles: [tools]
+    command: python -m scripts.smoke_test
+    restart: "no"
+    environment:
+      <<: [*use-kafka, *use-neo4j]
+    depends_on: []
+
+volumes:
+  kafka-data:
+  neo4j-data:
+  europe-data:
+  america-data:
+  africa-middle-east-data:
+  results:
