@@ -1,0 +1,73 @@
+{
+    "timestamp": "2026-05-24T21:55:38.147098",
+    "task": "airspace_next_window_traffic_prediction",
+    "prediction_type": "current_airspace_window_to_next_window_density",
+    "window_seconds": 120,
+    "total_events_loaded": 4733,
+    "global_model_round": 1,
+    "results": [
+        {
+            "region": "global",
+            "samples": 34,
+            "federated_global_accuracy": 1.0,
+            "centralized_baseline_accuracy": 1.0,
+            "comment": "Next-window evaluation completed."
+        },
+        {
+            "region": "europe",
+            "samples": 34,
+            "federated_global_accuracy": 0.9091,
+            "centralized_baseline_accuracy": 0.9091,
+            "comment": "Next-window evaluation completed."
+        },
+        {
+            "region": "america",
+            "samples": 34,
+            "federated_global_accuracy": 1.0,
+            "centralized_baseline_accuracy": 1.0,
+            "comment": "Next-window evaluation completed."
+        },
+        {
+            "region": "africa_middle_east",
+            "samples": 33,
+            "federated_global_accuracy": 0.5,
+            "centralized_baseline_accuracy": 0.5,
+            "comment": "Next-window evaluation completed."
+        },
+        {
+            "region": "france",
+            "samples": 33,
+            "federated_global_accuracy": 0.9,
+            "centralized_baseline_accuracy": 0.9,
+            "comment": "Next-window evaluation completed."
+        },
+        {
+            "region": "morocco",
+            "samples": 12,
+            "federated_global_accuracy": 0.0,
+            "centralized_baseline_accuracy": 1.0,
+            "comment": "Next-window evaluation completed."
+        },
+        {
+            "region": "spain",
+            "samples": 31,
+            "federated_global_accuracy": 0.7,
+            "centralized_baseline_accuracy": 0.7,
+            "comment": "Next-window evaluation completed."
+        },
+        {
+            "region": "germany",
+            "samples": 31,
+            "federated_global_accuracy": 0.4,
+            "centralized_baseline_accuracy": 0.6,
+            "comment": "Next-window evaluation completed."
+        },
+        {
+            "region": "united_kingdom",
+            "samples": 30,
+            "federated_global_accuracy": 0.0,
+            "centralized_baseline_accuracy": 1.0,
+            "comment": "Next-window evaluation completed."
+        }
+    ]
+}
