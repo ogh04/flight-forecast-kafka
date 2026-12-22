@@ -1,72 +1,53 @@
-import json
-from kafka import KafkaConsumer
+"""Store flights and traffic statistics in Neo4j."""
 
+import logging
+
+from src.common.areas import in_dashboard_airspace
+from src.common.kafka_io import from_json, make_consumer, run_batches, setup_logging, stop_on_signal
+from src.common.topics import ANALYTICS, FILTERED
+from src.config.settings import settings
 from src.db.neo4j_handler import Neo4jHandler
 
+log = logging.getLogger("storage")
 
-class Neo4jFlightConsumer:
-    def __init__(self):
-        self.consumer = KafkaConsumer(
-            "flights.filtered",
-            bootstrap_servers="localhost:9092",
-            group_id="neo4j-storage-group",
-            auto_offset_reset="latest",
-            enable_auto_commit=True,
-            api_version=(2, 8, 0),
-            value_deserializer=lambda x: json.loads(x.decode("utf-8"))
-        )
+CLEANUP_EVERY = 600  # seconds
 
-        self.neo4j = Neo4jHandler(
-            uri="bolt://localhost:7687",
-            username="neo4j",
-            password="password123"
-        )
 
-        self.saved_count = 0
+class Storage:
+    def __init__(self, database: Neo4jHandler):
+        self.database = database
+        self._last_cleanup = 0
 
-    def run(self):
-        print("=" * 70)
-        print("🗄️ Neo4j Storage Consumer started")
-        print("📡 Reading from Kafka topic: flights.filtered")
-        print("💾 Saving clean flight data into Neo4j")
-        print("🧭 Required for airspace prediction: latitude + longitude")
-        print("=" * 70 + "\n")
+    def handle(self, messages: list) -> None:
+        flights, snapshots = [], []
+        for message in messages:
+            value = from_json(message.value())
+            if value is None:
+                continue
+            if message.topic() == ANALYTICS:
+                snapshots.append(value)
+            elif value["type"] == "flight":
+                value["keep_history"] = in_dashboard_airspace(value["latitude"], value["longitude"])
+                flights.append(value)
 
-        self.neo4j.create_constraints()
-        print("✅ Neo4j constraints checked/created\n")
+        # If Neo4j is down this raises, the batch is not committed, and it is read again later.
+        self.database.save_flights(flights)
+        self.database.save_snapshots(snapshots)
+        for snapshot in snapshots:
+            self.cleanup(snapshot["time"])
 
-        try:
-            for message in self.consumer:
-                flight = message.value
-
-                self.neo4j.save_flight_event(flight)
-                self.saved_count += 1
-
-                print(
-                    f"✅ Saved to Neo4j: "
-                    f"{flight.get('callsign', 'Unknown')} | "
-                    f"{flight.get('origin_country', 'Unknown')} | "
-                    f"Lat: {flight.get('latitude')} | "
-                    f"Lon: {flight.get('longitude')} | "
-                    f"Alt: {flight.get('altitude')}m | "
-                    f"Speed: {flight.get('velocity')}km/h | "
-                    f"Source: {flight.get('data_source', 'unknown')}"
-                )
-
-                if self.saved_count % 20 == 0:
-                    print("\n" + "-" * 70)
-                    print(f"📊 Total flight events saved in Neo4j: {self.saved_count}")
-                    print("-" * 70 + "\n")
-
-        except KeyboardInterrupt:
-            print("\n🛑 Neo4j consumer stopped")
-            print(f"Total saved events: {self.saved_count}")
-
-        finally:
-            self.consumer.close()
-            self.neo4j.close()
+    def cleanup(self, now: int) -> None:
+        if now - self._last_cleanup >= CLEANUP_EVERY:
+            deleted = self.database.delete_events_before(now - int(settings.event_retention_hours * 3600))
+            self._last_cleanup = now
+            log.info("Deleted %d old events", deleted)
 
 
 if __name__ == "__main__":
-    consumer = Neo4jFlightConsumer()
-    consumer.run()
+    setup_logging()
+    database = Neo4jHandler()
+    database.create_constraints()
+    try:
+        run_batches(make_consumer("neo4j-storage", [FILTERED, ANALYTICS]), Storage(database).handle, stop_on_signal())
+    finally:
+        database.close()
