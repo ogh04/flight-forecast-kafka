@@ -1,166 +1,124 @@
-import json
-import sys
-from datetime import datetime
+"""The federated server. It never sees flights, only the weights sent by the clients."""
 
-import numpy as np
-from kafka import KafkaConsumer, KafkaProducer
+import logging
+import math
+import time
+from uuid import uuid4
+
+from src.common.areas import FL_REGIONS
+from src.common.kafka_io import (
+    SafeProducer,
+    from_json,
+    make_consumer,
+    poll_batch,
+    read_last,
+    setup_logging,
+    stop_on_signal,
+)
+from src.common.topics import GLOBAL_MODEL, LOCAL_MODELS
+from src.config.settings import settings
+from src.fl.model_utils import FEATURES, MODEL_VERSION, federated_average, new_model
+
+log = logging.getLogger("aggregator")
 
 
-MODEL_TASK = "airspace_next_window_traffic_prediction"
+def make_model(round_number: int, weights, bias: float, clients: dict) -> dict:
+    return {
+        "version": MODEL_VERSION,
+        "model_id": f"{round_number}-{uuid4().hex[:8]}",
+        "round": round_number,
+        "features": FEATURES,
+        "weights": [float(w) for w in weights],
+        "bias": float(bias),
+        "clients": clients,  # client -> number of samples
+        "created_at": int(time.time()),
+    }
 
-SUPPORTED_TASKS = {
-    "airspace_next_window_traffic_prediction",
-    "air_traffic_density_prediction",
-}
+
+class Round:
+    """Collect the updates of one round: at most one per client, all made from the same model."""
+
+    def __init__(self, model: dict, clients: set[str], quorum: int, timeout: float):
+        self.model = model
+        self.clients = clients
+        self.quorum = quorum
+        self.timeout = timeout
+        self.updates: dict[str, dict] = {}
+        self._first_update_at: float | None = None
+
+    def problem_with(self, update: dict) -> str | None:
+        if update.get("version") != MODEL_VERSION:
+            return "other model version"
+        if update.get("client") not in self.clients:
+            return "unknown client"
+        if update.get("base_model") != self.model["model_id"]:
+            return "made from an old model"
+        if update["client"] in self.updates:
+            return "this client already answered"
+        if not isinstance(update.get("samples"), int) or update["samples"] <= 0:
+            return "bad number of samples"
+        numbers = [*update.get("weights", []), update.get("bias")]
+        if len(numbers) != len(FEATURES) + 1 or not all(
+            isinstance(n, (int, float)) and math.isfinite(n) for n in numbers
+        ):
+            return "bad weights"
+        return None
+
+    def add(self, update: dict, now: float) -> bool:
+        problem = self.problem_with(update)
+        if problem:
+            log.info("Ignored an update from %s: %s", update.get("client"), problem)
+            return False
+        self.updates[update["client"]] = update
+        if self._first_update_at is None:
+            self._first_update_at = now
+        return True
+
+    def is_ready(self, now: float) -> bool:
+        """Everybody answered, or enough clients answered and we waited long enough."""
+        if len(self.updates) == len(self.clients):
+            return True
+        return len(self.updates) >= self.quorum and now - self._first_update_at >= self.timeout
+
+    def finish(self) -> dict:
+        updates = list(self.updates.values())
+        weights, bias = federated_average(updates)
+        return make_model(self.model["round"] + 1, weights, bias, {u["client"]: u["samples"] for u in updates})
 
 
-class FederatedModelAggregator:
-    def __init__(self, expected_updates=3):
-        self.expected_updates = int(expected_updates)
+def run(stop) -> None:
+    producer = SafeProducer()
+    consumer = make_consumer("fl-aggregator", [LOCAL_MODELS])
 
-        self.consumer = KafkaConsumer(
-            "fl.local.models",
-            bootstrap_servers="localhost:9092",
-            group_id="fl-traffic-aggregator-group",
-            auto_offset_reset="latest",
-            enable_auto_commit=True,
-            api_version=(2, 8, 0),
-            value_deserializer=lambda x: json.loads(x.decode("utf-8"))
-        )
+    def publish(model: dict) -> Round:
+        producer.send(GLOBAL_MODEL, model, key="global")
+        producer.flush()
+        log.info("Round %d published, clients: %s", model["round"], model["clients"])
+        return Round(model, set(FL_REGIONS), settings.quorum, settings.round_timeout_seconds)
 
-        self.producer = KafkaProducer(
-            bootstrap_servers="localhost:9092",
-            api_version=(2, 8, 0),
-            value_serializer=lambda v: json.dumps(v).encode("utf-8")
-        )
+    # After a restart, continue from the last model instead of starting again from zero.
+    saved = [m for m in read_last(GLOBAL_MODEL, 1) if m.get("version") == MODEL_VERSION]
+    if saved:
+        current = Round(saved[-1], set(FL_REGIONS), settings.quorum, settings.round_timeout_seconds)
+        log.info("Continuing from round %d", saved[-1]["round"])
+    else:
+        current = publish(make_model(0, *new_model(), {}))
 
-        self.global_model_topic = "fl.global.model"
-        self.buffer = []
-        self.global_round = 0
-
-    def aggregate_models(self):
-        total_samples = sum(max(1, int(update.get("samples", 1))) for update in self.buffer)
-
-        if total_samples == 0:
-            return None
-
-        weighted_weights = None
-        weighted_bias = 0.0
-        client_metrics = []
-
-        for update in self.buffer:
-            samples = max(1, int(update.get("samples", 1)))
-            factor = samples / total_samples
-
-            weights = np.array(update["weights"], dtype=float)
-            bias = float(update["bias"])
-
-            if weighted_weights is None:
-                weighted_weights = weights * factor
-            else:
-                weighted_weights += weights * factor
-
-            weighted_bias += bias * factor
-
-            client_metrics.append({
-                "client_id": update.get("client_id", "unknown"),
-                "region": update.get("region", "unknown"),
-                "samples": samples,
-                "accuracy": update.get("accuracy"),
-                "local_round": update.get("local_round")
-            })
-
-        self.global_round += 1
-
-        return {
-            "timestamp": datetime.now().isoformat(),
-            "task": MODEL_TASK,
-            "model_type": "logistic_regression",
-            "prediction_type": "current_airspace_window_to_next_window_density",
-            "global_round": self.global_round,
-            "aggregation_method": "FedAvg",
-            "participating_clients": len(self.buffer),
-            "total_samples": int(total_samples),
-            "weights": weighted_weights.tolist(),
-            "bias": float(weighted_bias),
-            "client_metrics": client_metrics,
-            "label_definition": "1 = next window high traffic, 0 = next window low/normal traffic"
-        }
-
-    def send_global_model(self, global_model):
-        self.producer.send(self.global_model_topic, value=global_model)
-        self.producer.flush()
-
-        print("\n" + "=" * 70)
-        print("🌍 GLOBAL AIRSPACE NEXT-WINDOW MODEL UPDATED")
-        print("=" * 70)
-        print(f"Task: {global_model['task']}")
-        print(f"Prediction type: {global_model['prediction_type']}")
-        print(f"Global round: {global_model['global_round']}")
-        print(f"Aggregation method: {global_model['aggregation_method']}")
-        print(f"Participating clients: {global_model['participating_clients']}")
-        print(f"Total samples: {global_model['total_samples']}")
-        print(f"Sent to Kafka topic: {self.global_model_topic}")
-        print("\nClient metrics:")
-
-        for metric in global_model["client_metrics"]:
-            print(
-                f" - {metric['client_id']} | "
-                f"Region: {metric['region']} | "
-                f"Samples: {metric['samples']} | "
-                f"Accuracy: {metric['accuracy']}"
-            )
-
-        print("=" * 70 + "\n")
-
-    def run(self):
-        print("=" * 70)
-        print("🌍 Federated Model Aggregator started")
-        print("=" * 70)
-        print("Task: Airspace Next-Window Traffic Prediction")
-        print("📡 Reading local model parameters from: fl.local.models")
-        print("📤 Sending global model to: fl.global.model")
-        print(f"Waiting for {self.expected_updates} local updates per global round")
-        print("=" * 70 + "\n")
-
-        try:
-            for message in self.consumer:
-                update = message.value
-
-                if update.get("task") not in SUPPORTED_TASKS:
-                    print(
-                        f"⚠️ Ignored unsupported model task: "
-                        f"{update.get('task', 'unknown')}"
-                    )
-                    continue
-
-                self.buffer.append(update)
-
-                print(
-                    f"📥 Local model received from {update.get('client_id', 'unknown')} | "
-                    f"Region: {update.get('region', 'unknown')} | "
-                    f"Samples: {update.get('samples')} | "
-                    f"Accuracy: {update.get('accuracy')}"
-                )
-
-                if len(self.buffer) >= self.expected_updates:
-                    global_model = self.aggregate_models()
-
-                    if global_model:
-                        self.send_global_model(global_model)
-
-                    self.buffer = []
-
-        except KeyboardInterrupt:
-            print("\n🛑 Federated aggregator stopped")
-
-        finally:
-            self.consumer.close()
-            self.producer.close()
+    try:
+        while not stop.is_set():
+            for message in poll_batch(consumer, timeout=0.5):
+                update = from_json(message.value())
+                if update:
+                    current.add(update, time.monotonic())
+            if current.is_ready(time.monotonic()):
+                stop.wait(settings.round_seconds)
+                current = publish(current.finish())
+                # Commit only now: if we stop before this line, the updates are read again.
+                consumer.commit(asynchronous=False)
+    finally:
+        consumer.close()
 
 
 if __name__ == "__main__":
-    expected_updates = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-
-    aggregator = FederatedModelAggregator(expected_updates=expected_updates)
-    aggregator.run()
+    setup_logging()
+    run(stop_on_signal())

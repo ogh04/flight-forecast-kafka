@@ -1,247 +1,98 @@
+"""The model: features, label, logistic regression and federated averaging. No Kafka here."""
+
+from dataclasses import dataclass
+
 import numpy as np
 
+from src.common.areas import LOCAL_HOUR_OFFSET
+from src.fl.windows import Window
 
-FEATURE_SIZE = 8
-
-SUPPORTED_MODEL_TASKS = {
-    "airspace_next_window_traffic_prediction",
-    "air_traffic_density_prediction",
-}
-
-
-def safe_float(value, default=0.0):
-    try:
-        if value is None:
-            return default
-        return float(value)
-    except Exception:
-        return default
+MODEL_VERSION = "traffic-v2"  # updates from another version are refused
+FEATURES = ["traffic", "trend", "on_ground_share", "hour_sin", "hour_cos"]
+TREND_WINDOWS = 3  # compare with the traffic 30 minutes ago
 
 
-def sigmoid(z):
-    z = np.clip(z, -500, 500)
-    return 1 / (1 + np.exp(-z))
+@dataclass(frozen=True)
+class Sample:
+    """What we know at time t, and what the traffic really was one hour later."""
+
+    start: int
+    features: np.ndarray
+    traffic_now: float
+    traffic_later: float | None  # None when the future is not known yet
 
 
-def predict_proba(X, weights, bias):
-    X = np.array(X, dtype=float)
+def make_sample(windows: dict[int, Window], start: int, region: str, seconds: int, horizon: int) -> Sample | None:
+    """None if a window we need is missing. A gap is skipped, never replaced by zero."""
+    now = windows.get(start)
+    before = windows.get(start - TREND_WINDOWS * seconds)
+    if now is None or before is None:
+        return None
+    target = start + horizon * seconds
+    later = windows.get(target)
+    # Local time of the hour we predict: the morning peak has the same meaning in each region.
+    angle = 2 * np.pi * ((target / 3600 + LOCAL_HOUR_OFFSET[region]) % 24) / 24
+    features = np.array([now.traffic, now.traffic - before.traffic, now.on_ground_share, np.sin(angle), np.cos(angle)])
+    return Sample(start, features, now.traffic, later.traffic if later else None)
+
+
+def make_samples(windows: dict[int, Window], region: str, seconds: int, horizon: int) -> list[Sample]:
+    samples = (make_sample(windows, start, region, seconds, horizon) for start in sorted(windows))
+    return [sample for sample in samples if sample is not None]
+
+
+@dataclass(frozen=True)
+class Preparation:
+    """What a client learns from its own past: its normal values and its "busy" limit.
+
+    It is computed from TRAINING data only. Using the test period here would be cheating.
+    """
+
+    mean: np.ndarray
+    std: np.ndarray
+    busy_limit: float
+
+    @classmethod
+    def fit(cls, samples: list[Sample]) -> "Preparation":
+        X = np.array([s.features for s in samples])
+        mean, std = X.mean(axis=0), X.std(axis=0)
+        std[std < 1e-9] = 1.0  # a constant feature must not be divided by zero
+        # Busy = more traffic than usual FOR THIS REGION. Each region has its own limit.
+        return cls(mean, std, float(np.median([s.traffic_now for s in samples])))
+
+    def X(self, samples: list[Sample]) -> np.ndarray:
+        return (np.array([s.features for s in samples]) - self.mean) / self.std
+
+    def y(self, samples: list[Sample]) -> np.ndarray:
+        return np.array([s.traffic_later > self.busy_limit for s in samples], dtype=float)
+
+
+def new_model() -> tuple[np.ndarray, float]:
+    return np.zeros(len(FEATURES)), 0.0
+
+
+def predict_proba(X: np.ndarray, weights: np.ndarray, bias: float) -> np.ndarray:
+    return 1 / (1 + np.exp(-np.clip(X @ weights + bias, -500, 500)))
+
+
+def train(X, y, weights, bias, epochs: int = 20, learning_rate: float = 0.5) -> tuple[np.ndarray, float]:
+    """Logistic regression with gradient descent, starting from the weights we received."""
     weights = np.array(weights, dtype=float)
-    return sigmoid(np.dot(X, weights) + float(bias))
+    for _ in range(epochs):
+        error = predict_proba(X, weights, bias) - y
+        weights -= learning_rate * (X.T @ error) / len(y)
+        bias -= learning_rate * float(error.mean())
+    return weights, bias
 
 
-def predict(X, weights, bias, threshold=0.5):
-    probabilities = predict_proba(X, weights, bias)
-    return (probabilities >= threshold).astype(int)
+def federated_average(updates: list[dict]) -> tuple[np.ndarray, float]:
+    """FedAvg: the average of the models. A client with more samples counts more."""
+    samples = np.array([u["samples"] for u in updates], dtype=float)
+    share = samples / samples.sum()
+    weights = share @ np.array([u["weights"] for u in updates], dtype=float)
+    return weights, float(share @ np.array([u["bias"] for u in updates], dtype=float))
 
 
-def evaluate_accuracy(X, y, weights, bias):
-    if len(y) == 0:
-        return 0.0
-
-    preds = predict(X, weights, bias)
-    return float(np.mean(preds == np.array(y, dtype=int)))
-
-
-def train_logistic_regression(
-    X,
-    y,
-    weights=None,
-    bias=0.0,
-    epochs=60,
-    learning_rate=0.15
-):
-    """
-    Binary logistic regression trained locally by each federated client.
-
-    Target:
-    0 = next window low / normal traffic
-    1 = next window high traffic
-    """
-
-    X = np.array(X, dtype=float)
-    y = np.array(y, dtype=float)
-
-    if X.ndim == 1:
-        X = X.reshape(1, -1)
-
-    if len(y) == 0:
-        if weights is None:
-            weights = np.zeros(FEATURE_SIZE, dtype=float)
-
-        return np.array(weights, dtype=float), float(bias), 0.0
-
-    if weights is None:
-        weights = np.zeros(FEATURE_SIZE, dtype=float)
-
-    weights = np.array(weights, dtype=float)
-    bias = float(bias)
-
-    n_samples = X.shape[0]
-
-    for _ in range(int(epochs)):
-        probabilities = predict_proba(X, weights, bias)
-        error = probabilities - y
-
-        dw = np.dot(X.T, error) / n_samples
-        db = np.mean(error)
-
-        weights -= learning_rate * dw
-        bias -= learning_rate * db
-
-    accuracy = evaluate_accuracy(X, y, weights, bias)
-
-    return weights, bias, accuracy
-
-
-def build_window_summary(events):
-    """
-    Convert a list of flight events inside one time window into traffic statistics.
-
-    This summary is used for:
-    - local federated training
-    - centralized evaluation
-    - dashboard airspace prediction
-    """
-
-    if not events:
-        return {
-            "event_count": 0,
-            "unique_aircraft": 0,
-            "avg_speed": 0.0,
-            "avg_altitude": 0.0,
-            "max_speed": 0.0,
-            "max_altitude": 0.0,
-            "on_ground_ratio": 0.0,
-            "high_speed_ratio": 0.0,
-        }
-
-    speeds = np.array(
-        [safe_float(e.get("velocity", 0)) for e in events],
-        dtype=float
-    )
-
-    altitudes = np.array(
-        [safe_float(e.get("altitude", 0)) for e in events],
-        dtype=float
-    )
-
-    aircraft_ids = set()
-
-    for event in events:
-        aircraft_id = (
-            event.get("icao24")
-            or event.get("callsign")
-            or event.get("flight_id")
-            or "Unknown"
-        )
-        aircraft_ids.add(str(aircraft_id))
-
-    on_ground_values = np.array(
-        [1.0 if bool(e.get("on_ground", False)) else 0.0 for e in events],
-        dtype=float
-    )
-
-    # Same threshold used in dashboard prediction
-    high_speed_values = np.array(
-        [1.0 if safe_float(e.get("velocity", 0)) >= 800 else 0.0 for e in events],
-        dtype=float
-    )
-
-    event_count = len(events)
-
-    return {
-        "event_count": int(event_count),
-        "unique_aircraft": int(len(aircraft_ids)),
-        "avg_speed": float(np.mean(speeds)) if event_count else 0.0,
-        "avg_altitude": float(np.mean(altitudes)) if event_count else 0.0,
-        "max_speed": float(np.max(speeds)) if event_count else 0.0,
-        "max_altitude": float(np.max(altitudes)) if event_count else 0.0,
-        "on_ground_ratio": float(np.mean(on_ground_values)) if event_count else 0.0,
-        "high_speed_ratio": float(np.mean(high_speed_values)) if event_count else 0.0,
-    }
-
-
-def summary_to_features(summary):
-    """
-    Convert traffic-window statistics into scaled ML features.
-
-    IMPORTANT:
-    This scaling must match the dashboard prediction scaling.
-    """
-
-    return np.array([
-        safe_float(summary.get("event_count")) / 100.0,
-        safe_float(summary.get("unique_aircraft")) / 100.0,
-        safe_float(summary.get("avg_speed")) / 1000.0,
-        safe_float(summary.get("avg_altitude")) / 15000.0,
-        safe_float(summary.get("max_speed")) / 1200.0,
-        safe_float(summary.get("max_altitude")) / 15000.0,
-        safe_float(summary.get("on_ground_ratio")),
-        safe_float(summary.get("high_speed_ratio")),
-    ], dtype=float)
-
-
-def traffic_threshold_for_region(region="global"):
-    """
-    Threshold used to define high traffic.
-
-    For the new task:
-    current airspace window features -> next window traffic label
-
-    These thresholds are simple and explainable for an academic demo.
-    """
-
-    region = str(region).lower()
-
-    thresholds = {
-        "global": 30,
-
-        # Federated clients
-        "europe": 20,
-        "america": 18,
-        "north_america": 18,
-        "africa_middle_east": 12,
-
-        # Dashboard airspaces
-        "france": 12,
-        "morocco": 6,
-        "spain": 10,
-        "germany": 12,
-        "united_kingdom": 12,
-    }
-
-    return thresholds.get(region, 15)
-
-
-def create_traffic_label(summary, region="global"):
-    """
-    Create label for next-window traffic density prediction.
-
-    0 = next window low / normal traffic
-    1 = next window high traffic
-
-    The label is applied to the target window.
-    In local_trainer.py:
-    X = previous window features
-    y = current window label
-
-    So the model learns:
-    window_t -> window_t+1
-    """
-
-    event_count = safe_float(summary.get("event_count"))
-    unique_aircraft = safe_float(summary.get("unique_aircraft"))
-    high_speed_ratio = safe_float(summary.get("high_speed_ratio"))
-
-    threshold = traffic_threshold_for_region(region)
-
-    if event_count >= threshold:
-        return 1
-
-    if unique_aircraft >= threshold * 0.80:
-        return 1
-
-    if high_speed_ratio >= 0.35 and event_count >= max(5, threshold * 0.50):
-        return 1
-
-    return 0
+def balanced_accuracy(y: np.ndarray, predicted: np.ndarray) -> float:
+    """Average of "busy found" and "normal found". Always giving the same answer scores 0.5."""
+    return float(np.mean([np.mean(predicted[y == value] == value) for value in (0, 1)]))
