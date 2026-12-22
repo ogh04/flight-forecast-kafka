@@ -9,6 +9,7 @@ import pytest
 from confluent_kafka import KafkaException
 from fastapi.testclient import TestClient
 
+from scripts.check_the_tests import BUGS
 from src.api import app as api
 from src.common.areas import NAMES, STUDY_REGIONS
 from src.common.topics import ALERTS, PREDICTIONS
@@ -125,3 +126,8 @@ def test_the_recorded_flights_can_be_read(results):
         position += 6 + 2 * (count - 1)
     assert position == len(data)
     assert frames.min() > 4000 and frames.max() < 12_000
+
+
+def test_the_page_gives_the_real_number_of_bugs():
+    text = (WEB / "index.html").read_text(encoding="utf-8")
+    assert f"<b>{len(BUGS)} bugs</b>" in text

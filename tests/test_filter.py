@@ -33,6 +33,7 @@ def test_real_sample(snapshot, producer):
         ({"altitude": "high"}, "altitude"),
         ({"velocity": -5}, "velocity"),
         ({"velocity": float("nan")}, "velocity"),
+        ({"altitude": float("inf")}, "altitude"),
         ({"icao24": None}, "icao24"),
         ({"snapshot_time": None}, "snapshot_time"),
         ({"type": "balloon"}, "type"),

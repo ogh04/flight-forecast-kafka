@@ -45,6 +45,19 @@ jobs:
           TEST_KAFKA_SERVER: localhost:9092
           TEST_NEO4J_URI: bolt://localhost:7687
 
+  # Puts bugs in a copy of the code, one by one: the tests must see all of them.
+  bugs:
+    runs-on: ubuntu-latest
+    needs: tests
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: python -m scripts.check_the_tests
+
   docker:
     runs-on: ubuntu-latest
     steps:
