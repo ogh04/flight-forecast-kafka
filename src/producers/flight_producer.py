@@ -108,6 +108,16 @@ class OpenSkyClient:
         return Snapshot(body["time"], [parse_state(s, body["time"]) for s in body["states"] or []])
 
 
+def lost_half_of_the_sky(snapshot: Snapshot, last: Snapshot | None) -> bool:
+    """The antennas failed, not the airlines: half of the world's aircraft cannot land in a few minutes.
+
+    After one hour we accept the new level, because it can be a real change of the source.
+    """
+    if last is None or snapshot.time - last.time > 3600:
+        return False
+    return len(snapshot.flights) < len(last.flights) / 2
+
+
 def publish(snapshot: Snapshot, producer: SafeProducer) -> None:
     """Send every aircraft, then one "end of snapshot" marker on each partition.
 
@@ -136,22 +146,24 @@ def run(client: OpenSkyClient, producer: SafeProducer, stop) -> None:
     log.info(
         "OpenSky access: %s, one request every %d seconds", "account" if client.has_account else "anonymous", interval
     )
-    last_time = 0
+    last: Snapshot | None = None
 
     while not stop.is_set():
         wait = interval
         try:
             snapshot = client.fetch()
-            if snapshot.time <= last_time or not snapshot.flights:
+            if not snapshot.flights or (last and snapshot.time <= last.time):
                 log.warning("No new data from OpenSky")
+            elif lost_half_of_the_sky(snapshot, last):
+                log.warning("Refused: %d aircraft, %d just before", len(snapshot.flights), len(last.flights))
             else:
                 publish(snapshot, producer)
-                last_time = snapshot.time
+                last = snapshot
                 log.info("Published %d aircraft", len(snapshot.flights))
         except RateLimited as error:
             log.warning("%s", error)
             wait = max(interval, error.retry_after)
-        except (requests.RequestException, ValueError, KeyError) as error:
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as error:
             # A gap in the data is honest. Invented flights would poison the training data.
             log.error("OpenSky request failed, nothing is published: %s", error)
         stop.wait(wait)

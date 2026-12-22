@@ -4,7 +4,7 @@ import pytest
 import requests
 
 from src.common.topics import RAW
-from src.producers.flight_producer import OpenSkyClient, RateLimited, parse_state, poll_interval, publish, run
+from src.producers.flight_producer import OpenSkyClient, RateLimited, Snapshot, parse_state, poll_interval, publish, run
 
 
 def test_reads_a_real_opensky_answer(snapshot):
@@ -62,3 +62,29 @@ def test_publishes_nothing_when_opensky_fails(producer, error):
 
     run(BrokenClient(), producer, stop)
     assert producer.values(RAW) == []
+
+
+class FakeClient(OpenSkyClient):
+    """Gives these pictures one after the other, then stops the program."""
+
+    def __init__(self, pictures, stop):
+        super().__init__()
+        self.pictures, self.stop = list(pictures), stop
+
+    def fetch(self):
+        picture = self.pictures.pop(0)
+        if not self.pictures:
+            self.stop.set()
+        return picture
+
+
+def test_a_picture_with_half_of_the_sky_is_refused(snapshot, producer, monkeypatch):
+    def picture(seconds, aircraft):
+        return Snapshot(1000 + seconds, snapshot.flights[:aircraft])
+
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda seconds: None)
+    pictures = [picture(0, 27), picture(90, 10), picture(180, 26), picture(270, 5), picture(4000, 5)]
+    run(FakeClient(pictures, stop), producer, stop)
+    markers = {m["value"]["snapshot_time"] for m in producer.sent if m["value"]["type"] == "snapshot_end"}
+    assert markers == {1000, 1180, 5000}  # after one hour the new level is accepted
