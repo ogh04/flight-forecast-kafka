@@ -85,3 +85,24 @@ def test_the_store_survives_a_restart_and_refuses_duplicates(tmp_path):
     after_restart = WindowStore(tmp_path, "europe")
     assert after_restart.windows == {600: window}
     assert not after_restart.save(window)
+
+
+def test_half_a_line_after_a_power_cut_does_not_stop_the_client(tmp_path):
+    store = WindowStore(tmp_path, "europe")
+    store.save(Window(600, 42.0, 6))
+    with store.path.open("a") as file:
+        file.write('{"start": 1200, "traf')
+    again = WindowStore(tmp_path, "europe")
+    assert list(again.windows) == [600]
+    assert again.save(Window(1200, 43.0, 6))  # the lost window comes again from Kafka
+    assert WindowStore(tmp_path, "europe").windows == again.windows
+    assert len(store.path.read_text().splitlines()) == 2
+
+
+def test_a_window_is_really_on_the_disk_before_the_client_continues(tmp_path, monkeypatch):
+    """Without this, a power cut could lose the window after its position was saved in Kafka."""
+    store = WindowStore(tmp_path, "europe")
+    on_disk = []
+    monkeypatch.setattr("os.fsync", lambda number: on_disk.append(store.path.read_text()))
+    store.save(Window(600, 42.0, 6))
+    assert len(on_disk) == 1 and "42.0" in on_disk[0]
