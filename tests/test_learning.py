@@ -5,10 +5,18 @@ from synthetic import constant, daily_cycle
 from src.common.areas import FL_REGIONS
 from src.config.settings import settings
 from src.fl.client.local_trainer import FederatedClient
-from src.fl.evaluation.evaluate_models import evaluate, split
-from src.fl.model_utils import FEATURES, MODEL_VERSION, Preparation, balanced_accuracy, federated_average, make_samples
+from src.fl.evaluation.evaluate_models import evaluate, same_hour_yesterday, split
+from src.fl.model_utils import (
+    FEATURES,
+    MODEL_VERSION,
+    Preparation,
+    Sample,
+    balanced_accuracy,
+    federated_average,
+    make_samples,
+)
 from src.fl.server.model_aggregator import Round, make_model
-from src.fl.windows import WindowStore
+from src.fl.windows import Window, WindowStore
 
 
 def update(client="europe", base="0-a", samples=100, weights=None, **changes):
@@ -153,3 +161,12 @@ def test_the_model_learns_a_daily_cycle():
         scores = result["balanced_accuracy"]
         assert scores["federated"] > scores["rule_same_as_now"] > scores["rule_always_the_same"] == 0.5
         assert abs(scores["federated"] - scores["centralized"]) < 0.05
+
+
+def test_the_rule_of_yesterday_looks_exactly_24_hours_before_the_target():
+    hour, day = 3600, 86_400
+    windows = {start: Window(start, traffic, 0.0, 5) for start, traffic in [(hour, 90), (day, 10), (day + hour, 95)]}
+    sample = Sample(day, np.zeros(len(FEATURES)), traffic_now=10, traffic_later=None)
+    assert same_hour_yesterday([sample], windows, hour, busy_limit=50).tolist() == [True]  # 90, not 10
+    del windows[hour]
+    assert same_hour_yesterday([sample], windows, hour, busy_limit=50).tolist() == [False]  # unknown: same as now

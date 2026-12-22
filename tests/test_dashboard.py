@@ -97,7 +97,8 @@ def test_everything_is_running(sky):
         ],
     }
     refused = {"status": "refused", "reason": "not enough data"}
-    scores = {"federated": 0.8, "centralized": 0.82, "rule_same_as_now": 0.75, "rule_always_the_same": 0.5}
+    scores = {"federated": 0.8, "centralized": 0.82, "rule_same_as_now": 0.75}
+    scores |= {"rule_same_hour_yesterday": 0.78, "rule_always_the_same": 0.5}
     settings.results_path.write_text(
         json.dumps(
             {

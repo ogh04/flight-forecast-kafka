@@ -57,6 +57,13 @@ def train_federated(clients: dict[str, tuple[np.ndarray, np.ndarray]], rounds: i
     return weights, bias
 
 
+def same_hour_yesterday(samples: list, windows: dict, target_after: int, busy_limit: float) -> np.ndarray:
+    """A strong simple rule: the traffic we predict = the traffic 24 hours before that moment."""
+    yesterday = (windows.get(s.start + target_after - 86_400) for s in samples)
+    known = [w.traffic if w else s.traffic_now for w, s in zip(yesterday, samples, strict=True)]
+    return np.array(known) > busy_limit
+
+
 def reason_to_refuse(train_samples: list, test_samples: list, y_test: np.ndarray | None) -> str | None:
     if len(train_samples) < MIN_TRAIN or len(test_samples) < MIN_TEST:
         return f"not enough data: {len(train_samples)} training and {len(test_samples)} test windows"
@@ -103,6 +110,9 @@ def evaluate(all_windows: dict[str, dict]) -> dict:
             "federated": predict_proba(X_test, *federated) >= 0.5,
             "centralized": predict_proba(X_test, *central) >= 0.5,
             "rule_same_as_now": np.array([s.traffic_now > preparation.busy_limit for s in future]),
+            "rule_same_hour_yesterday": same_hour_yesterday(
+                future, all_windows[region], horizon * seconds, preparation.busy_limit
+            ),
             "rule_always_the_same": np.full(len(y_test), usual),
         }
         results[region] = {

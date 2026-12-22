@@ -25,6 +25,7 @@ METHODS = {
     "federated": "Federated model",
     "centralized": "Centralized model",
     "rule_same_as_now": "Simple rule: same as now",
+    "rule_same_hour_yesterday": "Simple rule: same hour yesterday",
     "rule_always_the_same": "Simple rule: always the same answer",
 }
 
@@ -177,7 +178,7 @@ def show_learning() -> None:
         st.dataframe(pd.DataFrame(scores).T.style.format("{:.0%}"))
         st.caption(
             "Balanced accuracy on days the model has never seen. 50% is what you get without looking at the data. "
-            "The model is useful only where it is better than the two simple rules."
+            "The model is useful only where it is better than the simple rules."
         )
     st.caption(f"Evaluated on {evaluation['created_at'][:10]}.")
 
