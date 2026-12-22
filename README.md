@@ -70,10 +70,38 @@ The evaluation is built to be hard to fool:
 
 - train on the past, test on the future, with a gap of one hour between them;
 - balanced accuracy, because always answering "busy" must give 50%, not 90%;
-- comparison with a centralized model and with two simple rules. If "same as now" does better, the model is useless;
+- comparison with a centralized model, with each region training alone, and with simple rules;
 - no score at all if there is too little data or only one class.
 
-**No score is published yet.** It will be added after several days of real data.
+## Results
+
+Balanced accuracy on 20 real days of December 2026 (1 to 21, without the 18th). The model learned on the first 14 days
+and was tested on the last 6. Always giving the same answer scores 50%.
+
+| Region | Federated model | Each region alone | Rule: same as now | Rule: same hour yesterday |
+|---|---|---|---|---|
+| Europe | 95.6% | **96.3%** | 91.6% | 94.4% |
+| America | 96.6% | **98.3%** | 91.6% | 97.7% |
+| Africa / Middle East | 90.0% | **90.9%** | 84.9% | 86.1% |
+
+What we learn from it:
+
+- The federated model is clearly better than "same as now" in the three regions.
+- It is not clearly better than "same hour yesterday": a little better in Europe and Africa / Middle East, a little
+  worse in America. Air traffic repeats every day, so this simple rule is hard to beat. One week of test is too short to
+  be sure about differences this small.
+- Sharing the weights did not improve the accuracy. With two weeks of data, each region already knows enough alone.
+  Federated learning should help more when a region has little data; this is the next experiment.
+- 18 December is excluded because the source was incomplete that day (the world lost half of its aircraft in 10
+  minutes). With this day included, the federated model looked better than all the simple rules. It was an illusion
+  created by bad data.
+
+The data comes from the [adsb.lol history](https://www.adsb.lol/docs/open-data/historical/). The counts are in
+[`datasets/adsb_lol`](datasets/adsb_lol), so everybody can check the result in a few seconds:
+
+```bash
+python -m src.fl.evaluation.evaluate_models datasets/adsb_lol results/evaluation_history.json
+```
 
 ## What changed in version 2
 

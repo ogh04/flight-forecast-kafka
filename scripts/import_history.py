@@ -5,7 +5,7 @@ python -m scripts.import_history 2026-12-01 2026-12-21
 Source: the daily history of adsb.lol (Open Database License, https://www.adsb.lol/docs/open-data/historical/).
 One day is about 3.5 GB. It is read during the download and never stored: we keep only the counts.
 
-The result goes to data/history and is never mixed with the live data, because adsb.lol and OpenSky
+The result goes to datasets/adsb_lol and is never mixed with the live data, because adsb.lol and OpenSky
 do not have the same antennas, so they do not see exactly the same number of aircraft.
 """
 
@@ -30,7 +30,7 @@ from src.fl.windows import Window, WindowStore
 
 log = logging.getLogger("history")
 
-FOLDER = Path("data/history")
+FOLDER = Path("datasets/adsb_lol")
 URL = "https://github.com/adsblol/globe_history_{day:%Y}/releases/download/{tag}/{tag}.tar.{part}"
 TAG = "v{day:%Y.%m.%d}-planes-readsb-prod-0"
 DAY = 86_400
@@ -98,7 +98,7 @@ def make_windows(day_start: int, airborne: np.ndarray, on_ground: np.ndarray) ->
     traffic = airborne.reshape(-1, per_window).mean(axis=1)
     shares = share.reshape(-1, per_window).mean(axis=1)
     return [
-        Window(day_start + i * settings.window_seconds, float(t), float(s), per_window)
+        Window(day_start + i * settings.window_seconds, round(float(t), 1), round(float(s), 4), per_window)
         for i, (t, s) in enumerate(zip(traffic, shares, strict=True))
     ]
 
@@ -119,12 +119,22 @@ def read_day(day: date) -> dict[str, list[Window]]:
     return {region: make_windows(day_start, airborne[region], on_ground[region]) for region in FL_REGIONS}
 
 
+def is_complete(windows: dict[str, list[Window]]) -> bool:
+    """False if the world loses half of its aircraft in 10 minutes: the antennas failed, not the airlines."""
+    world = np.sum([[window.traffic for window in region] for region in windows.values()], axis=0)
+    return bool(np.all(world[1:] >= world[:-1] / 2))
+
+
 def main(first: date, last: date) -> None:
     days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
     stores = {region: WindowStore(FOLDER, region) for region in FL_REGIONS}
     known = {datetime.fromtimestamp(start, UTC).date() for start in stores["europe"].windows}
     with Pool(2) as pool:
-        for windows in pool.imap(read_day, [day for day in days if day not in known]):
+        missing = [day for day in days if day not in known]
+        for day, windows in zip(missing, pool.imap(read_day, missing), strict=True):
+            if not is_complete(windows):
+                log.warning("%s is skipped: the source is incomplete", day)
+                continue
             for region, store in stores.items():
                 for window in windows[region]:
                     store.save(window)

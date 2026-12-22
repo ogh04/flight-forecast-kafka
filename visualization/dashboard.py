@@ -23,6 +23,7 @@ OLD_DATA_SECONDS = 45 * 60
 REGION_NAMES = {"europe": "Europe", "america": "America", "africa_middle_east": "Africa / Middle East"}
 METHODS = {
     "federated": "Federated model",
+    "region_alone": "Model of the region alone",
     "centralized": "Centralized model",
     "rule_same_as_now": "Simple rule: same as now",
     "rule_same_hour_yesterday": "Simple rule: same hour yesterday",

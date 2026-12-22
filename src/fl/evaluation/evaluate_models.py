@@ -1,6 +1,7 @@
 """Honest evaluation: train on the past, test on the future, compare with simple rules.
 
-python -m src.fl.evaluation.evaluate_models
+python -m src.fl.evaluation.evaluate_models                                                    (live data)
+python -m src.fl.evaluation.evaluate_models datasets/adsb_lol results/evaluation_history.json  (past days)
 
 It replays the federated training on the stored windows. The training period, the "busy" limit
 and the scaling never use the test period. In real life the three files would be in three
@@ -9,7 +10,9 @@ different places. Reading them together is allowed only here, to compare the met
 
 import json
 import logging
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
 import numpy as np
 
@@ -58,10 +61,19 @@ def train_federated(clients: dict[str, tuple[np.ndarray, np.ndarray]], rounds: i
 
 
 def same_hour_yesterday(samples: list, windows: dict, target_after: int, busy_limit: float) -> np.ndarray:
-    """A strong simple rule: the traffic we predict = the traffic 24 hours before that moment."""
-    yesterday = (windows.get(s.start + target_after - 86_400) for s in samples)
-    known = [w.traffic if w else s.traffic_now for w, s in zip(yesterday, samples, strict=True)]
-    return np.array(known) > busy_limit
+    """A strong simple rule: the traffic we predict = the traffic 24 hours before that moment.
+
+    If yesterday is missing we take the day before, up to one week, and then the traffic of now.
+    """
+
+    def guess(sample) -> float:
+        for days in range(1, 8):
+            window = windows.get(sample.start + target_after - days * 86_400)
+            if window:
+                return window.traffic
+        return sample.traffic_now
+
+    return np.array([guess(s) for s in samples]) > busy_limit
 
 
 def reason_to_refuse(train_samples: list, test_samples: list, y_test: np.ndarray | None) -> str | None:
@@ -105,9 +117,11 @@ def evaluate(all_windows: dict[str, dict]) -> dict:
 
     for region, (preparation, past, future, y_test) in prepared.items():
         X_test = preparation.X(future)
+        alone = train(*data[region], *new_model(), epochs=ROUNDS * 20)
         usual = float(np.mean(preparation.y(past)) >= 0.5)
         answers = {
             "federated": predict_proba(X_test, *federated) >= 0.5,
+            "region_alone": predict_proba(X_test, *alone) >= 0.5,
             "centralized": predict_proba(X_test, *central) >= 0.5,
             "rule_same_as_now": np.array([s.traffic_now > preparation.busy_limit for s in future]),
             "rule_same_hour_yesterday": same_hour_yesterday(
@@ -134,15 +148,18 @@ def evaluate(all_windows: dict[str, dict]) -> dict:
     }
 
 
-def main() -> None:
-    report = evaluate({region: WindowStore(settings.data_dir, region).windows for region in FL_REGIONS})
-    settings.results_path.parent.mkdir(parents=True, exist_ok=True)
-    settings.results_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+def main(data: Path, output: Path) -> None:
+    report = evaluate({region: WindowStore(data, region).windows for region in FL_REGIONS})
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
     for region, result in report["regions"].items():
         log.info("%s: %s", region, result.get("balanced_accuracy") or f"no score, {result['reason']}")
-    log.info("Saved in %s", settings.results_path)
+    log.info("Saved in %s", output)
 
 
 if __name__ == "__main__":
     setup_logging()
-    main()
+    if len(sys.argv) == 3:
+        main(Path(sys.argv[1]), Path(sys.argv[2]))
+    else:
+        main(settings.data_dir, settings.results_path)

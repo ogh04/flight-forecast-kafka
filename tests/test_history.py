@@ -10,6 +10,7 @@ import pytest
 
 from scripts import import_history
 from src.common.areas import FL_REGIONS
+from src.fl.windows import Window
 
 DAY = date(2026, 12, 1)
 DAY_START = 1_796_083_200
@@ -61,6 +62,15 @@ def test_each_aircraft_is_counted_where_it_was_at_that_moment(windows):
 def test_a_day_has_144_windows_and_old_positions_are_forgotten(windows):
     assert [len(windows[region]) for region in FL_REGIONS] == [144] * 3
     assert all(window.traffic == 0 for region in FL_REGIONS for window in windows[region][1:])
+
+
+def test_a_day_where_the_antennas_failed_is_refused():
+    normal = {region: [Window(i, 100, 0.1, 5) for i in range(144)] for region in FL_REGIONS}
+    assert import_history.is_complete(normal)
+    one_region_closes = normal | {"europe": [Window(i, 100 if i < 140 else 0, 0.1, 5) for i in range(144)]}
+    assert import_history.is_complete(one_region_closes)  # possible: the airspace of one region can close
+    failure = {region: [Window(i, 100 if i < 140 else 5, 0.1, 5) for i in range(144)] for region in FL_REGIONS}
+    assert not import_history.is_complete(failure)
 
 
 class FakeResponse:
