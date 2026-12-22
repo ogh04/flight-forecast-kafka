@@ -1,137 +1,78 @@
-import json
-from datetime import datetime
-from kafka import KafkaConsumer, KafkaProducer
+"""Watch the valid flights and publish an alert when something is really unusual."""
+
+import logging
+
+from src.common.kafka_io import SafeProducer, from_json, make_consumer, run_batches, setup_logging, stop_on_signal
+from src.common.topics import ALERTS, FILTERED
+
+log = logging.getLogger("alerts")
+
+# International transponder codes that pilots select in an emergency.
+EMERGENCY_CODES = {"7500": "unlawful interference", "7600": "radio failure", "7700": "emergency"}
+
+FAST_DESCENT = -30  # m/s, about 6,000 feet per minute. A normal descent is around -10.
+LOW_ALTITUDE = 300  # metres
+LOW_AND_FAST = 550  # km/h. Airliners land at 250-300 km/h.
+
+COOLDOWN = 1800  # seconds without repeating the same alert for the same aircraft
 
 
-class FlightAlertConsumer:
-    def __init__(self):
-        self.consumer = KafkaConsumer(
-            "flights.raw",
-            bootstrap_servers="localhost:9092",
-            group_id="flight-alert-group",
-            auto_offset_reset="latest",
-            enable_auto_commit=True,
-            value_deserializer=lambda x: json.loads(x.decode("utf-8"))
-        )
+def detect(flight: dict) -> list[tuple[str, str, str]]:
+    """(type, severity, message) for each problem. A missing value never creates an alert."""
+    found = []
+    code = flight.get("squawk")
+    if code in EMERGENCY_CODES:
+        found.append(("EMERGENCY_CODE", "HIGH", f"Code {code}: {EMERGENCY_CODES[code]}"))
+    if flight["on_ground"]:
+        return found
 
-        self.producer = KafkaProducer(
-            bootstrap_servers="localhost:9092",
-            value_serializer=lambda v: json.dumps(v).encode("utf-8")
-        )
+    altitude, velocity = flight.get("altitude"), flight.get("velocity")
+    vertical_rate = flight.get("vertical_rate")
+    if vertical_rate is not None and vertical_rate <= FAST_DESCENT:
+        found.append(("FAST_DESCENT", "MEDIUM", f"Descending at {vertical_rate:.0f} m/s"))
+    if altitude is not None and velocity is not None and altitude < LOW_ALTITUDE and velocity > LOW_AND_FAST:
+        found.append(("LOW_AND_FAST", "MEDIUM", f"{velocity:.0f} km/h at {altitude:.0f} m"))
+    return found
 
-        self.alert_topic = "flights.alerts"
-        self.alert_count = 0
 
-    def detect_alerts(self, flight):
-        alerts = []
+class AlertDetector:
+    def __init__(self, producer: SafeProducer):
+        self.producer = producer
+        self._last_sent: dict[tuple[str, str], int] = {}  # (aircraft, alert type) -> time
 
-        callsign = flight.get("callsign", "Unknown")
-        country = flight.get("origin_country", "Unknown")
-        altitude = float(flight.get("altitude", 0) or 0)
-        velocity = float(flight.get("velocity", 0) or 0)
-        latitude = flight.get("latitude")
-        longitude = flight.get("longitude")
-        on_ground = bool(flight.get("on_ground", False))
-
-        if latitude is None or longitude is None:
-            alerts.append({
-                "type": "MISSING_POSITION",
-                "severity": "HIGH",
-                "message": "Flight has missing latitude or longitude"
-            })
-
-        if velocity > 1000:
-            alerts.append({
-                "type": "HIGH_SPEED",
-                "severity": "MEDIUM",
-                "message": f"Flight speed is very high: {velocity:.2f} km/h"
-            })
-
-        if altitude > 13000:
-            alerts.append({
-                "type": "HIGH_ALTITUDE",
-                "severity": "MEDIUM",
-                "message": f"Flight altitude is very high: {altitude:.2f} m"
-            })
-
-        if altitude < 500 and velocity > 100 and not on_ground:
-            alerts.append({
-                "type": "LOW_ALTITUDE_AIRBORNE",
-                "severity": "HIGH",
-                "message": f"Flight is airborne at low altitude: {altitude:.2f} m"
-            })
-
-        final_alerts = []
-
-        for alert in alerts:
-            final_alerts.append({
-                "alert_id": f"ALERT-{datetime.now().timestamp()}",
-                "timestamp": datetime.now().isoformat(),
-                "flight_id": flight.get("flight_id"),
-                "icao24": flight.get("icao24"),
-                "callsign": callsign,
-                "origin_country": country,
-                "latitude": latitude,
-                "longitude": longitude,
-                "altitude": altitude,
-                "velocity": velocity,
-                "on_ground": on_ground,
-                "alert_type": alert["type"],
-                "severity": alert["severity"],
-                "message": alert["message"]
-            })
-
-        return final_alerts
-
-    def send_alert(self, alert):
-        self.producer.send(self.alert_topic, value=alert)
+    def handle(self, messages: list) -> None:
+        for message in messages:
+            flight = from_json(message.value())
+            if flight and flight["type"] == "flight":
+                self.check(flight)
         self.producer.flush()
-        self.alert_count += 1
 
-        print("\n" + "=" * 70)
-        print("🚨 REAL-TIME FLIGHT ALERT")
-        print("=" * 70)
-        print(f"Type: {alert['alert_type']}")
-        print(f"Severity: {alert['severity']}")
-        print(f"Callsign: {alert['callsign']}")
-        print(f"Country: {alert['origin_country']}")
-        print(f"Altitude: {alert['altitude']:.2f} m")
-        print(f"Speed: {alert['velocity']:.2f} km/h")
-        print(f"Message: {alert['message']}")
-        print(f"✅ Sent to Kafka topic: {self.alert_topic}")
-        print("=" * 70 + "\n")
+    def check(self, flight: dict) -> None:
+        now = flight["snapshot_time"]
+        for kind, severity, text in detect(flight):
+            key = (flight["icao24"], kind)
+            if now - self._last_sent.get(key, 0) < COOLDOWN:
+                continue
+            self._last_sent[key] = now
+            alert = {
+                "alert_id": f"{kind}-{flight['flight_id']}",
+                "time": now,
+                "type": kind,
+                "severity": severity,
+                "message": text,
+                "icao24": flight["icao24"],
+                "callsign": flight["callsign"],
+                "latitude": flight["latitude"],
+                "longitude": flight["longitude"],
+            }
+            self.producer.send(ALERTS, alert, key=flight["icao24"])
+            log.warning("%s %s: %s", severity, flight["callsign"] or flight["icao24"], text)
 
-    def run(self):
-        print("=" * 70)
-        print("🚨 Flight Alert Consumer started")
-        print("📡 Reading from Kafka topic: flights.raw")
-        print("📤 Sending alerts to Kafka topic: flights.alerts")
-        print("=" * 70 + "\n")
-
-        try:
-            processed_count = 0
-
-            for message in self.consumer:
-                  flight = message.value
-                  processed_count += 1
-
-                  if processed_count % 20 == 0:
-                       print(f"✅ Processed {processed_count} flights, no alert yet...")
-
-                  alerts = self.detect_alerts(flight)
-
-                  for alert in alerts:
-                       self.send_alert(alert)
-
-        except KeyboardInterrupt:
-            print("\n🛑 Alert consumer stopped")
-            print(f"Total alerts generated: {self.alert_count}")
-
-        finally:
-            self.consumer.close()
-            self.producer.close()
+        # Forget the old entries, otherwise the memory grows for ever.
+        if len(self._last_sent) > 10_000:
+            self._last_sent = {k: t for k, t in self._last_sent.items() if now - t < COOLDOWN}
 
 
 if __name__ == "__main__":
-    consumer = FlightAlertConsumer()
-    consumer.run()
+    setup_logging()
+    run_batches(make_consumer("flight-alerts", [FILTERED]), AlertDetector(SafeProducer()).handle, stop_on_signal())
