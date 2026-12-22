@@ -9,13 +9,19 @@ import time
 from confluent_kafka import TopicPartition
 
 from src.common.kafka_io import make_consumer, read_last
-from src.common.topics import ANALYTICS, GLOBAL_MODEL, RAW, TOPICS
+from src.common.topics import ANALYTICS, DEAD_LETTER, GLOBAL_MODEL, RAW, TOPICS
 from src.config.settings import settings
 from src.db.neo4j_handler import Neo4jHandler
 from src.db.reader import FlightReader
 
 MAX_AGE = 45 * 60  # seconds
 CONSTRAINTS = {"aircraft_id", "country_name", "event_id", "snapshot_time"}
+
+
+def positions(consumer, topic: str) -> list[tuple[int, int]]:
+    """For each partition: the position of the oldest message that is kept, and of the next one to come."""
+    partitions, _ = TOPICS[topic]
+    return [consumer.get_watermark_offsets(TopicPartition(topic, p), timeout=10) for p in range(partitions)]
 
 
 def check_topics() -> str:
@@ -25,12 +31,16 @@ def check_topics() -> str:
         expected = {name: partitions for name, (partitions, _) in TOPICS.items()}
         wrong = {name: found.get(name, 0) for name in expected if found.get(name) != expected[name]}
         assert not wrong, f"wrong number of partitions: {wrong}"
-        sizes = [consumer.get_watermark_offsets(TopicPartition(RAW, p), timeout=10) for p in range(expected[RAW])]
+        raw, broken = positions(consumer, RAW), positions(consumer, DEAD_LETTER)
     finally:
         consumer.close()
-    counts = [high - low for low, high in sizes]
+    counts = [high - low for low, high in raw]
     assert all(counts), f"a partition of {RAW} is empty: {counts}"
-    return f"{len(expected)} topics, messages in {RAW} per partition: {counts}"
+    # The filter is strict. If it refuses many messages, OpenSky changed something.
+    # Count since the beginning: the two topics do not keep their messages for the same time.
+    received, dead = (sum(high for _, high in places) for places in (raw, broken))
+    assert dead <= received / 100, f"{dead} broken messages for {received} received, look at {DEAD_LETTER}"
+    return f"{len(expected)} topics, messages in {RAW} per partition: {counts}, broken messages: {dead}"
 
 
 def check_statistics() -> str:

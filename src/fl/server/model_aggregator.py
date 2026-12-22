@@ -57,7 +57,8 @@ class Round:
             return "this client already answered"
         if not isinstance(update.get("samples"), int) or update["samples"] <= 0:
             return "bad number of samples"
-        numbers = [*update.get("weights", []), update.get("bias")]
+        weights = update.get("weights")
+        numbers = [*weights, update.get("bias")] if isinstance(weights, list) else []
         if len(numbers) != len(FEATURES) + 1 or not all(
             isinstance(n, (int, float)) and math.isfinite(n) for n in numbers
         ):

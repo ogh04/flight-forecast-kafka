@@ -57,6 +57,7 @@ def test_one_client_cannot_answer_for_three():
         {"version": "v1"},
         {"samples": 0},
         {"weights": [1.0]},
+        {"weights": 5},
         {"bias": float("nan")},
         {"bias": None},
     ],
