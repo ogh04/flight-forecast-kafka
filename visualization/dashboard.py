@@ -1,784 +1,249 @@
+"""The dashboard: it only reads. Run it from the project folder with: streamlit run visualization/dashboard.py"""
+
 import json
+import sys
 import time
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import streamlit as st
 
-try:
-    from streamlit_autorefresh import st_autorefresh
-except ImportError:
-    st_autorefresh = None
-from kafka import KafkaConsumer
-from neo4j import GraphDatabase
+# Streamlit puts only the folder of this file on the path, and `src` is one level above.
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from src.common.areas import AIRSPACES, FL_REGIONS  # noqa: E402
+from src.common.kafka_io import read_last  # noqa: E402
+from src.common.topics import ALERTS, GLOBAL_MODEL, PREDICTIONS  # noqa: E402
+from src.config.settings import settings  # noqa: E402
+from src.db.neo4j_handler import Neo4jHandler  # noqa: E402
+from src.db.reader import WORLD, FlightReader  # noqa: E402
 
-st.set_page_config(
-    page_title="Flight Intelligence Dashboard",
-    page_icon="✈️",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-st.markdown(
-    """
-    <style>
-        .main { background-color: #f8fafc; }
-        .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
-        .hero-box {
-            background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 58%, #0284c7 100%);
-            padding: 28px 32px; border-radius: 22px; color: white;
-            margin-bottom: 22px; box-shadow: 0px 10px 28px rgba(15, 23, 42, 0.20);
-        }
-        .hero-title { font-size: 34px; font-weight: 800; margin-bottom: 6px; }
-        .hero-subtitle { font-size: 16px; opacity: 0.92; }
-        .section-note {
-            background-color: #ffffff; border: 1px solid #e5e7eb; border-left: 5px solid #2563eb;
-            padding: 14px 18px; border-radius: 14px; margin-bottom: 18px; color: #334155;
-        }
-        .status-ok { color: #15803d; font-weight: 700; }
-        .status-warning { color: #b45309; font-weight: 700; }
-        .status-danger { color: #b91c1c; font-weight: 700; }
-        div[data-testid="stMetricValue"] { font-size: 28px; font-weight: 800; }
-        div[data-testid="stMetricLabel"] { font-size: 14px; color: #475569; }
-        .stTabs [data-baseweb="tab-list"] { gap: 8px; }
-        .stTabs [data-baseweb="tab"] {
-            background-color: #ffffff; border-radius: 12px; padding: 10px 18px; border: 1px solid #e5e7eb;
-        }
-        .stTabs [aria-selected="true"] {
-            background-color: #dbeafe; border: 1px solid #3b82f6; color: #1d4ed8; font-weight: 700;
-        }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-NEO4J_URI = "bolt://localhost:7687"
-NEO4J_USERNAME = "neo4j"
-NEO4J_PASSWORD = "password123"
-EVALUATION_PATH = Path("results/fl_evaluation_results.json")
-
-
-SUPPORTED_MODEL_TASKS = {
-    "airspace_next_window_traffic_prediction",
-    "air_traffic_density_prediction",
+REFRESH_SECONDS = 60  # OpenSky gives us a new picture every few minutes, so 1 second was useless
+OLD_DATA_SECONDS = 45 * 60
+REGION_NAMES = {"europe": "Europe", "america": "America", "africa_middle_east": "Africa / Middle East"}
+METHODS = {
+    "federated": "Federated model",
+    "centralized": "Centralized model",
+    "rule_same_as_now": "Simple rule: same as now",
+    "rule_always_the_same": "Simple rule: always the same answer",
 }
 
-AIRSPACE_ZONES = {
-    "France Airspace": {
-        "lat_min": 41.0,
-        "lat_max": 51.5,
-        "lon_min": -5.5,
-        "lon_max": 9.5
-    },
-    "Morocco Airspace": {
-        "lat_min": 27.0,
-        "lat_max": 36.5,
-        "lon_min": -13.5,
-        "lon_max": -1.0
-    },
-    "Spain Airspace": {
-        "lat_min": 35.0,
-        "lat_max": 44.5,
-        "lon_min": -10.0,
-        "lon_max": 4.5
-    },
-    "Germany Airspace": {
-        "lat_min": 47.0,
-        "lat_max": 55.5,
-        "lon_min": 5.5,
-        "lon_max": 15.5
-    },
-    "United Kingdom Airspace": {
-        "lat_min": 49.0,
-        "lat_max": 61.0,
-        "lon_min": -8.5,
-        "lon_max": 2.0
-    },
-    "Europe Airspace": {
-        "lat_min": 35.0,
-        "lat_max": 72.0,
-        "lon_min": -25.0,
-        "lon_max": 45.0
-    },
-    "North America Airspace": {
-        "lat_min": 25.0,
-        "lat_max": 60.0,
-        "lon_min": -130.0,
-        "lon_max": -50.0
-    },
-    "Africa / Middle East Airspace": {
-        "lat_min": -35.0,
-        "lat_max": 40.0,
-        "lon_min": -20.0,
-        "lon_max": 65.0
-    },
-}
-
-
-def safe_float(value, default=0.0):
-    try:
-        if value is None:
-            return default
-        return float(value)
-    except Exception:
-        return default
-
-
-def build_window_summary_df(df):
-    if df.empty:
-        return {
-            "event_count": 0,
-            "unique_aircraft": 0,
-            "avg_speed": 0.0,
-            "avg_altitude": 0.0,
-            "max_speed": 0.0,
-            "max_altitude": 0.0,
-            "on_ground_ratio": 0.0,
-            "high_speed_ratio": 0.0,
-        }
-
-    velocity = pd.to_numeric(df["velocity"], errors="coerce").fillna(0)
-    altitude = pd.to_numeric(df["altitude"], errors="coerce").fillna(0)
-    on_ground = df["on_ground"].fillna(False).astype(bool)
-
-    return {
-        "event_count": int(len(df)),
-        "unique_aircraft": int(df["icao24"].nunique()) if "icao24" in df.columns else int(len(df)),
-        "avg_speed": float(velocity.mean()),
-        "avg_altitude": float(altitude.mean()),
-        "max_speed": float(velocity.max()),
-        "max_altitude": float(altitude.max()),
-        "on_ground_ratio": float(on_ground.mean()),
-        "high_speed_ratio": float((velocity >= 800).mean()),
+STYLE = """
+<style>
+    .block-container { padding-top: 4.5rem; padding-bottom: 2rem; }
+    .hero-box {
+        background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 58%, #0284c7 100%);
+        padding: 28px 32px; border-radius: 22px; color: white;
+        margin-bottom: 22px; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.20);
     }
+    .hero-title { font-size: 34px; font-weight: 800; margin-bottom: 6px; }
+    .hero-subtitle { font-size: 16px; opacity: 0.92; }
+    div[data-testid="stMetricValue"] { font-size: 28px; font-weight: 800; }
+</style>
+"""
+HERO = """
+<div class="hero-box">
+    <div class="hero-title">✈️ Real-Time Flight Intelligence Platform</div>
+    <div class="hero-subtitle">OpenSky, Apache Kafka, Neo4j and Federated Learning</div>
+</div>
+"""
 
 
-def summary_to_scaled_features(summary):
-    return np.array([
-        safe_float(summary.get("event_count")) / 100.0,
-        safe_float(summary.get("unique_aircraft")) / 100.0,
-        safe_float(summary.get("avg_speed")) / 1000.0,
-        safe_float(summary.get("avg_altitude")) / 15000.0,
-        safe_float(summary.get("max_speed")) / 1200.0,
-        safe_float(summary.get("max_altitude")) / 15000.0,
-        safe_float(summary.get("on_ground_ratio")),
-        safe_float(summary.get("high_speed_ratio")),
-    ], dtype=float)
-
-
-def get_airspace_events(zone, limit):
-    query = f"""
-    MATCH (e:FlightEvent)
-    WHERE e.latitude IS NOT NULL
-      AND e.longitude IS NOT NULL
-      AND e.latitude >= {zone["lat_min"]}
-      AND e.latitude <= {zone["lat_max"]}
-      AND e.longitude >= {zone["lon_min"]}
-      AND e.longitude <= {zone["lon_max"]}
-    RETURN 
-        e.flight_id AS flight_id,
-        e.icao24 AS icao24,
-        e.callsign AS callsign,
-        e.origin_country AS origin_country,
-        e.latitude AS latitude,
-        e.longitude AS longitude,
-        e.altitude AS altitude,
-        e.velocity AS velocity,
-        e.heading AS heading,
-        e.on_ground AS on_ground,
-        e.data_source AS data_source,
-        e.processed_at AS processed_at
-    ORDER BY e.processed_at DESC
-    LIMIT {int(limit)}
-    """
-
-    return query_to_dataframe(query)
-
-
-class Neo4jDashboardClient:
-    def __init__(self):
-        self.driver = GraphDatabase.driver(
-            NEO4J_URI,
-            auth=(NEO4J_USERNAME, NEO4J_PASSWORD),
-        )
-
-    def close(self):
-        self.driver.close()
-
-    def run_query(self, query):
-        with self.driver.session() as session:
-            result = session.run(query)
-            return [record.data() for record in result]
+# ---------------------------------------------------------------- data
 
 
 @st.cache_resource
-def get_client():
-    return Neo4jDashboardClient()
+def get_reader() -> FlightReader:
+    return FlightReader(Neo4jHandler().driver)
 
 
-def query_to_dataframe(query):
-    try:
-        client = get_client()
-        data = client.run_query(query)
-        return pd.DataFrame(data)
-    except Exception as e:
-        st.error(f"Neo4j query failed: {e}")
-        return pd.DataFrame()
+@st.cache_data(ttl=REFRESH_SECONDS / 2, show_spinner=False)
+def latest_traffic() -> dict | None:
+    return get_reader().latest_traffic()
 
 
-def check_neo4j_connection():
-    try:
-        df = query_to_dataframe("RETURN 1 AS status")
-        return not df.empty
-    except Exception:
-        return False
+@st.cache_data(ttl=REFRESH_SECONDS / 2, show_spinner=False)
+def traffic_since(since: int) -> list[dict]:
+    return get_reader().traffic_since(since)
 
 
-def sigmoid(z):
-    z = np.clip(z, -500, 500)
-    return 1 / (1 + np.exp(-z))
+@st.cache_data(ttl=REFRESH_SECONDS / 2, show_spinner=False)
+def aircraft_now(snapshot_time: int, area: str) -> pd.DataFrame:
+    aircraft = pd.DataFrame(get_reader().aircraft_now(snapshot_time, AIRSPACES.get(area, WORLD)))
+    return aircraft.round({"altitude_m": 0, "speed_kmh": 0})
 
 
-def load_latest_global_model_for_dashboard():
-    try:
-        consumer = KafkaConsumer(
-            "fl.global.model",
-            bootstrap_servers="localhost:9092",
-            group_id=f"dashboard-prediction-reader-{int(time.time())}",
-            auto_offset_reset="earliest",
-            enable_auto_commit=True,
-            api_version=(2, 8, 0),
-            value_deserializer=lambda x: json.loads(x.decode("utf-8")),
-            consumer_timeout_ms=2500,
-        )
-
-        latest_model = None
-
-        for message in consumer:
-            model = message.value
-            if model.get("task") in SUPPORTED_MODEL_TASKS:
-                latest_model = model
-
-        consumer.close()
-        return latest_model
-
-    except Exception as e:
-        return {"error": str(e)}
+@st.cache_data(ttl=REFRESH_SECONDS / 2, show_spinner=False)
+def last_messages(topic: str, count: int) -> list[dict]:
+    return read_last(topic, count)
 
 
-def load_evaluation_results():
-    if not EVALUATION_PATH.exists():
+def load_evaluation() -> dict | None:
+    if not settings.results_path.exists():
         return None
+    return json.loads(settings.results_path.read_text(encoding="utf-8"))
 
+
+def clock(seconds: int) -> str:
+    return time.strftime("%d %b %H:%M UTC", time.gmtime(seconds))
+
+
+def show_number(value, unit: str = "") -> str:
+    return "unknown" if value is None else f"{value:,.0f}{unit}"
+
+
+# ---------------------------------------------------------------- tabs
+
+
+def show_overview(traffic: dict) -> None:
+    columns = st.columns(4)
+    columns[0].metric("✈️ In the air now", show_number(traffic["airborne"]))
+    columns[1].metric("🛬 On the ground", show_number(traffic["on_ground"]))
+    columns[2].metric("⚡ Average speed", show_number(traffic.get("average_speed_kmh"), " km/h"))
+    columns[3].metric("⬆️ Average altitude", show_number(traffic.get("average_altitude_m"), " m"))
+
+    st.markdown("### Aircraft in the air, last 24 hours")
+    history = pd.DataFrame(traffic_since(traffic["time"] - 86_400))
+    history["time"] = pd.to_datetime(history["time"], unit="s")
+    st.line_chart(history.set_index("time")[list(FL_REGIONS)].rename(columns=REGION_NAMES), y_label="aircraft")
+    st.caption("Each aircraft is counted once, in the region where it is flying. Times are in UTC.")
+
+
+def show_map(traffic: dict) -> None:
+    area = st.selectbox("Airspace", [*AIRSPACES, "World"])
+    aircraft = aircraft_now(traffic["time"], area)
+    if aircraft.empty:
+        st.info(f"No aircraft seen over {area} in the last snapshot.")
+        return
+    st.map(aircraft, latitude="latitude", longitude="longitude", size=20 if area == "World" else 3000)
+    st.markdown(f"### {len(aircraft):,} aircraft over {area}")
+    st.dataframe(aircraft.sort_values("callsign"), hide_index=True)
+
+
+def show_analytics(traffic: dict) -> None:
+    aircraft = aircraft_now(traffic["time"], "World")
+    if aircraft.empty:
+        st.info("No aircraft in the last snapshot.")
+        return
+    flying = aircraft[~aircraft["on_ground"].astype(bool)]
+    left, right = st.columns(2)
+    with left:
+        st.markdown("### 🌍 Countries with most aircraft in the air")
+        st.bar_chart(flying["country"].value_counts().head(10), horizontal=True, sort=False)
+        st.caption("Country where the aircraft is registered, not where it is flying.")
+    with right:
+        st.markdown("### 🚨 Last alerts")
+        alerts = pd.DataFrame(last_messages(ALERTS, 50))
+        if alerts.empty:
+            st.success("No alert.")
+        else:
+            alerts["time"] = alerts["time"].map(clock)
+            st.dataframe(alerts[::-1][["time", "severity", "callsign", "message"]], hide_index=True)
+
+    columns = ["callsign", "country", "speed_kmh", "altitude_m"]
+    left, right = st.columns(2)
+    with left:
+        st.markdown("### 🚀 Fastest now")
+        st.dataframe(flying.dropna(subset="speed_kmh").nlargest(10, "speed_kmh")[columns], hide_index=True)
+    with right:
+        st.markdown("### 🏔️ Highest now")
+        st.dataframe(flying.dropna(subset="altitude_m").nlargest(10, "altitude_m")[columns], hide_index=True)
+
+
+def show_learning() -> None:
+    models = last_messages(GLOBAL_MODEL, 1)
+    if models:
+        model = models[-1]
+        clients = ", ".join(f"{REGION_NAMES[name]} ({n:,} samples)" for name, n in model["clients"].items())
+        st.metric("🌍 Round of the global model", model["round"])
+        st.caption(f"Last update sent by: {clients}" if clients else "No client has enough data to train yet.")
+    else:
+        st.info("The aggregator has not published a model yet.")
+
+    st.markdown("### Is the model useful?")
+    evaluation = load_evaluation()
+    if evaluation is None:
+        st.warning("No evaluation yet. Collect a few days of data, then run:")
+        st.code("docker compose run --rm evaluate", language="bash")
+        return
+
+    scores = {}
+    for region, result in evaluation["regions"].items():
+        if result["status"] == "ok":
+            scores[REGION_NAMES[region]] = {METHODS[m]: s for m, s in result["balanced_accuracy"].items()}
+        else:
+            st.warning(f"{REGION_NAMES[region]}: no score, {result['reason']}.")
+    if scores:
+        st.dataframe(pd.DataFrame(scores).T.style.format("{:.0%}"))
+        st.caption(
+            "Balanced accuracy on days the model has never seen. 50% is what you get without looking at the data. "
+            "The model is useful only where it is better than the two simple rules."
+        )
+    st.caption(f"Evaluated on {evaluation['created_at'][:10]}.")
+
+
+def show_prediction() -> None:
+    minutes = settings.horizon_windows * settings.window_seconds // 60
+    st.caption(f"Question: {minutes} minutes from now, will the region be busier than its usual level (its median)?")
+    latest = {p["region"]: p for p in last_messages(PREDICTIONS, 50)}
+    if not latest:
+        needed = settings.min_train_samples + settings.horizon_windows
+        hours = needed * settings.window_seconds / 3600
+        st.info(f"No prediction yet. A client needs about {hours:.0f} hours of data before it starts to learn.")
+        return
+    for column, region in zip(st.columns(len(FL_REGIONS)), FL_REGIONS, strict=True):
+        with column, st.container(border=True):
+            st.markdown(f"#### {REGION_NAMES[region]}")
+            prediction = latest.get(region)
+            if prediction is None:
+                st.write("Not enough data yet.")
+                continue
+            busy = prediction["busy_probability"] >= 0.5
+            st.markdown("🔴 **Busy**" if busy else "🟢 **Normal**")
+            st.metric("Probability of busy", f"{prediction['busy_probability']:.0%}")
+            st.write(f"Now: {prediction['traffic_now']:,.0f} aircraft. Busy above {prediction['busy_limit']:,.0f}.")
+            st.caption(f"For {clock(prediction['target_start'])}, model of round {prediction['model_round']}")
+
+
+# ---------------------------------------------------------------- page
+
+
+def show(tab, content, *arguments) -> None:
+    """A problem in one tab must not hide the others."""
+    with tab:
+        try:
+            content(*arguments)
+        except Exception as error:
+            st.error(f"This part is not available: {error}")
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def show_page() -> None:
     try:
-        with open(EVALUATION_PATH, "r", encoding="utf-8") as file:
-            return json.load(file)
-    except Exception as e:
-        st.error(f"Could not read evaluation file: {e}")
-        return None
+        traffic = latest_traffic()
+    except Exception as error:
+        st.error(f"Neo4j is not available: {error}")
+        return
+    if traffic is None:
+        st.info("No data yet. The first snapshot arrives a few seconds after the producer starts.")
+        return
 
-
-with st.sidebar:
-    st.title("🛫 Control Panel")
-    st.caption("Flight Intelligence Platform")
-
-    if st.button("🔄 Refresh Dashboard", use_container_width=True):
-        st.rerun()
-
-    st.markdown("---")
-    st.subheader("Auto Refresh")
-
-    auto_refresh = st.checkbox("Enable auto-refresh", value=True)
-
-    refresh_interval = st.selectbox(
-        "Refresh interval",
-        options=[1, 30, 60, 120],
-        index=0,
-        format_func=lambda x: "Instant / 1 second" if x == 1 else f"{x} seconds"
-    )
-
-    if auto_refresh:
-        if st_autorefresh is not None:
-            st_autorefresh(
-                interval=refresh_interval * 1000,
-                key="dashboard_auto_refresh"
-            )
-        else:
-            st.warning(
-                "Auto-refresh package is not installed. Run: "
-                "pip install streamlit-autorefresh"
-            )
-
-    st.markdown("---")
-    st.subheader("System Status")
-
-    neo4j_status = check_neo4j_connection()
-
-    if neo4j_status:
-        st.markdown('<span class="status-ok">● Neo4j Connected</span>', unsafe_allow_html=True)
+    age = time.time() - traffic["time"]
+    if age > OLD_DATA_SECONDS:
+        st.warning(f"Old data: the last picture of the sky is from {clock(traffic['time'])}. Check the producer.")
     else:
-        st.markdown('<span class="status-danger">● Neo4j Not Available</span>', unsafe_allow_html=True)
+        st.caption(f"● Live. Last picture of the sky: {clock(traffic['time'])} ({age // 60:.0f} min ago).")
 
-    evaluation_data_sidebar = load_evaluation_results()
-
-    if evaluation_data_sidebar:
-        st.markdown('<span class="status-ok">● Evaluation File Found</span>', unsafe_allow_html=True)
-    else:
-        st.markdown('<span class="status-warning">● Evaluation Missing</span>', unsafe_allow_html=True)
-
-    st.markdown("---")
-    st.subheader("Stack")
-    st.write("Apache Kafka")
-    st.write("OpenSky API")
-    st.write("Neo4j Graph DB")
-    st.write("Streamlit")
-    st.write("Federated Learning")
-
-    st.markdown("---")
-    st.info(
-        "Kafka handles real-time streaming. Neo4j stores historical events. "
-        "Federated Learning trains local regional models and aggregates them with FedAvg."
+    overview, live_map, analytics, learning, prediction = st.tabs(
+        ["📊 Overview", "🗺️ Map", "📈 Analytics", "🤖 Federated Learning", "🧠 Prediction"]
     )
-
-
-st.markdown(
-    """
-    <div class="hero-box">
-        <div class="hero-title">✈️ Real-Time Flight Intelligence Platform</div>
-        <div class="hero-subtitle">
-            End-to-end Big Data pipeline using Apache Kafka, OpenSky API, Neo4j, Streamlit and Federated Learning.
-        </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-total_events_df = query_to_dataframe("""
-MATCH (e:FlightEvent)
-RETURN count(e) AS total_events
-""")
-
-total_aircraft_df = query_to_dataframe("""
-MATCH (a:Aircraft)
-RETURN count(a) AS total_aircraft
-""")
-
-total_countries_df = query_to_dataframe("""
-MATCH (c:Country)
-RETURN count(c) AS total_countries
-""")
-
-avg_stats_df = query_to_dataframe("""
-MATCH (e:FlightEvent)
-RETURN 
-    round(avg(e.velocity), 2) AS average_speed,
-    round(avg(e.altitude), 2) AS average_altitude
-""")
-
-total_events = int(total_events_df["total_events"].iloc[0]) if not total_events_df.empty else 0
-total_aircraft = int(total_aircraft_df["total_aircraft"].iloc[0]) if not total_aircraft_df.empty else 0
-total_countries = int(total_countries_df["total_countries"].iloc[0]) if not total_countries_df.empty else 0
-average_speed = avg_stats_df["average_speed"].iloc[0] if not avg_stats_df.empty else 0
-average_altitude = avg_stats_df["average_altitude"].iloc[0] if not avg_stats_df.empty else 0
-
-
-tab_overview, tab_map, tab_analytics, tab_fl, tab_prediction = st.tabs(
-    [
-        "📊 Overview",
-        "🗺️ Map & Live Events",
-        "📈 Analytics",
-        "🤖 Federated Learning",
-        "🧠 Airspace Prediction",
-    ]
-)
-
-
-with tab_overview:
-    st.subheader("📊 Platform Overview")
-
-    st.markdown(
-        """
-        <div class="section-note">
-        This page summarizes the current state of the real-time flight data pipeline.
-        The metrics below are loaded from Neo4j, which stores cleaned flight events produced through Kafka.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        st.metric("✈️ Flight Events", total_events)
-    with col2:
-        st.metric("🛩️ Aircraft", total_aircraft)
-    with col3:
-        st.metric("🌍 Countries", total_countries)
-    with col4:
-        st.metric("⚡ Avg Speed km/h", average_speed)
-
-    col5, col6, col7 = st.columns(3)
-    with col5:
-        st.metric("⬆️ Avg Altitude m", average_altitude)
-    with col6:
-        st.metric("🗄️ Storage", "Neo4j")
-    with col7:
-        st.metric("📡 Stream", "Kafka")
-
-    st.markdown("---")
-    left_col, right_col = st.columns(2)
-
-    with left_col:
-        st.markdown("### 📡 Data Source Distribution")
-        source_df = query_to_dataframe("""
-        MATCH (e:FlightEvent)
-        RETURN coalesce(e.data_source, "unknown") AS data_source, count(e) AS total
-        ORDER BY total DESC
-        """)
-        if not source_df.empty:
-            st.bar_chart(source_df.set_index("data_source"))
-            st.dataframe(source_df, use_container_width=True)
-        else:
-            st.info("No data source information available yet.")
-
-    with right_col:
-        st.markdown("### 🧩 Architecture Summary")
-        st.markdown(
-            """
-            1. **OpenSky API** provides real-time flight observations.  
-            2. **Kafka Producer** publishes events to `flights.raw`.  
-            3. **Consumers** filter, analyze, alert and store data.  
-            4. **Neo4j** stores cleaned flight events as a graph.  
-            5. **Streamlit** provides visualization and model interaction.  
-            6. **Federated Learning** trains regional clients and aggregates with FedAvg.
-            """
-        )
-
-
-with tab_map:
-    st.subheader("🗺️ Latest Flight Positions")
-    map_df = query_to_dataframe("""
-    MATCH (e:FlightEvent)
-    WHERE e.latitude IS NOT NULL AND e.longitude IS NOT NULL
-    RETURN 
-        e.latitude AS lat,
-        e.longitude AS lon,
-        e.callsign AS callsign,
-        e.origin_country AS country,
-        e.altitude AS altitude,
-        e.velocity AS velocity,
-        e.data_source AS data_source,
-        e.processed_at AS processed_at
-    ORDER BY e.processed_at DESC
-    LIMIT 500
-    """)
-
-    if not map_df.empty:
-        map_df["lat"] = pd.to_numeric(map_df["lat"], errors="coerce")
-        map_df["lon"] = pd.to_numeric(map_df["lon"], errors="coerce")
-        map_df = map_df.dropna(subset=["lat", "lon"])
-        st.map(map_df[["lat", "lon"]])
-        st.dataframe(map_df, use_container_width=True)
-    else:
-        st.info("No flight positions available yet.")
-
-    st.markdown("---")
-    st.subheader("🕐 Latest Stored Flight Events")
-    latest_df = query_to_dataframe("""
-    MATCH (e:FlightEvent)
-    RETURN 
-        e.callsign AS callsign,
-        e.origin_country AS country,
-        e.altitude AS altitude_m,
-        e.velocity AS speed_kmh,
-        e.heading AS heading,
-        e.on_ground AS on_ground,
-        e.data_source AS data_source,
-        e.processed_at AS processed_at
-    ORDER BY processed_at DESC
-    LIMIT 30
-    """)
-    if not latest_df.empty:
-        st.dataframe(latest_df, use_container_width=True)
-    else:
-        st.info("No flight events stored yet.")
-
-
-with tab_analytics:
-    st.subheader("📈 Real-Time Analytics")
-    st.caption("Analytical views built from cleaned flight events stored in Neo4j.")
-    left_col, right_col = st.columns(2)
-
-    with left_col:
-        st.markdown("### 🌍 Top Countries by Flight Events")
-        countries_df = query_to_dataframe("""
-        MATCH (e:FlightEvent)
-        RETURN e.origin_country AS country, count(e) AS total_events
-        ORDER BY total_events DESC
-        LIMIT 10
-        """)
-        if not countries_df.empty:
-            st.bar_chart(countries_df.set_index("country"))
-            st.dataframe(countries_df, use_container_width=True)
-        else:
-            st.info("No country data available yet.")
-
-    with right_col:
-        st.markdown("### 🛩️ Top Aircraft by Event Count")
-        aircraft_df = query_to_dataframe("""
-        MATCH (a:Aircraft)-[:HAS_EVENT]->(e:FlightEvent)
-        RETURN 
-            a.icao24 AS aircraft_icao24,
-            a.last_callsign AS last_callsign,
-            count(e) AS total_events
-        ORDER BY total_events DESC
-        LIMIT 10
-        """)
-        if not aircraft_df.empty:
-            st.dataframe(aircraft_df, use_container_width=True)
-        else:
-            st.info("No aircraft data available yet.")
-
-    st.markdown("---")
-    left_col, right_col = st.columns(2)
-
-    with left_col:
-        st.markdown("### 🚀 Fastest Flights")
-        fastest_df = query_to_dataframe("""
-        MATCH (e:FlightEvent)
-        RETURN 
-            e.callsign AS callsign,
-            e.origin_country AS country,
-            e.velocity AS speed_kmh,
-            e.altitude AS altitude_m,
-            e.data_source AS data_source
-        ORDER BY speed_kmh DESC
-        LIMIT 10
-        """)
-        if not fastest_df.empty:
-            st.dataframe(fastest_df, use_container_width=True)
-        else:
-            st.info("No speed data available yet.")
-
-    with right_col:
-        st.markdown("### 🏔️ Highest Altitude Flights")
-        highest_df = query_to_dataframe("""
-        MATCH (e:FlightEvent)
-        RETURN 
-            e.callsign AS callsign,
-            e.origin_country AS country,
-            e.altitude AS altitude_m,
-            e.velocity AS speed_kmh,
-            e.data_source AS data_source
-        ORDER BY altitude_m DESC
-        LIMIT 10
-        """)
-        if not highest_df.empty:
-            st.dataframe(highest_df, use_container_width=True)
-        else:
-            st.info("No altitude data available yet.")
-
-
-with tab_fl:
-    st.subheader("🤖 Federated Learning Evaluation")
-    st.caption(
-        "This is the real model evaluation. It compares the global federated model "
-        "against a centralized baseline using historical data stored in Neo4j."
-    )
-    evaluation_data = load_evaluation_results()
-
-    if evaluation_data:
-        global_model_round = evaluation_data.get("global_model_round", "N/A")
-        window_seconds = evaluation_data.get("window_seconds", "N/A")
-        total_events_loaded = evaluation_data.get("total_events_loaded", 0)
-        evaluation_timestamp = evaluation_data.get("timestamp", "N/A")
-
-        col1, col2, col3, col4 = st.columns(4)
-        with col1:
-            st.metric("🌍 Global Model Round", global_model_round)
-        with col2:
-            st.metric("🪟 Window Seconds", window_seconds)
-        with col3:
-            st.metric("📦 Events Used", total_events_loaded)
-        with col4:
-            st.metric("🧠 Task", "Traffic Density")
-
-        st.caption(f"Last evaluation timestamp: {evaluation_timestamp}")
-        results = evaluation_data.get("results", [])
-
-        if results:
-            eval_df = pd.DataFrame(results)
-            st.markdown("### 📊 Federated vs Centralized Model Comparison")
-            st.dataframe(eval_df, use_container_width=True)
-            chart_columns = ["region", "federated_global_accuracy", "centralized_baseline_accuracy"]
-
-            if all(col in eval_df.columns for col in chart_columns):
-                chart_df = eval_df[chart_columns].copy().dropna()
-                if not chart_df.empty:
-                    chart_df = chart_df.set_index("region")
-                    st.bar_chart(chart_df)
-                else:
-                    st.warning("Accuracy values are not available yet. Run evaluation after collecting more data.")
-
-            st.markdown("### 🧾 Interpretation")
-            st.info(
-                "The federated model is trained by regional clients that send only model parameters to Kafka. "
-                "The centralized baseline is trained on historical data stored in Neo4j. "
-                "The comparison shows the effect of data volume and regional distribution on model quality."
-            )
-        else:
-            st.warning("Evaluation file exists, but no evaluation results were found.")
-    else:
-        st.warning("No Federated Learning evaluation results found yet.")
-        st.code("python -m src.fl.evaluation.evaluate_models --window-seconds 10", language="bash")
-
-
-with tab_prediction:
-    st.subheader("🧠 Airspace Next-Window Traffic Prediction")
-    st.caption(
-        "This module predicts the next traffic-window density for a selected airspace. "
-        "It uses the latest real flight events stored in Neo4j and the latest global federated model from Kafka."
-    )
-
-    st.info(
-        "The prediction is based on the aircraft current geographic position "
-        "using latitude and longitude, not on the aircraft origin country."
-    )
-
-    global_model = load_latest_global_model_for_dashboard()
-
-    if isinstance(global_model, dict) and "error" in global_model:
-        st.error(f"Could not load global model from Kafka: {global_model['error']}")
-
-    elif global_model is None:
-        st.warning(
-            "No Federated Global Model found yet. "
-            "Run the FL aggregator and the 3 clients first until you get a global model."
-        )
-
-        st.code(
-            """
-python -m src.fl.server.model_aggregator 3
-
-python -m src.fl.client.local_trainer client_1 europe 10 50
-python -m src.fl.client.local_trainer client_2 america 10 50
-python -m src.fl.client.local_trainer client_3 africa_middle_east 10 50
-            """,
-            language="bash",
-        )
-
-    else:
-        st.success(
-            f"Global model loaded successfully | "
-            f"Round: {global_model.get('global_round', 'N/A')} | "
-            f"Aggregation: {global_model.get('aggregation_method', 'FedAvg')} | "
-            f"Task: {global_model.get('task', 'unknown')}"
-        )
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-            selected_airspace = st.selectbox(
-                "Choose Airspace",
-                list(AIRSPACE_ZONES.keys()),
-                index=0
-            )
-
-        with col2:
-            latest_events_limit = st.slider(
-                "Latest flight events used",
-                min_value=20,
-                max_value=300,
-                value=100,
-                step=20
-            )
-
-        zone = AIRSPACE_ZONES[selected_airspace]
-        airspace_df = get_airspace_events(zone, latest_events_limit)
-
-        st.markdown("### Current Airspace Window")
-
-        if airspace_df.empty:
-            st.warning(
-                "No recent flight events found inside this airspace. "
-                "Try another airspace or collect more data."
-            )
-
-        else:
-            summary = build_window_summary_df(airspace_df)
-            features = summary_to_scaled_features(summary)
-
-            col1, col2, col3, col4 = st.columns(4)
-
-            with col1:
-                st.metric("Events", summary["event_count"])
-
-            with col2:
-                st.metric("Unique Aircraft", summary["unique_aircraft"])
-
-            with col3:
-                st.metric("Avg Speed km/h", round(summary["avg_speed"], 2))
-
-            with col4:
-                st.metric("Avg Altitude m", round(summary["avg_altitude"], 2))
-
-            col5, col6, col7, col8 = st.columns(4)
-
-            with col5:
-                st.metric("Max Speed km/h", round(summary["max_speed"], 2))
-
-            with col6:
-                st.metric("Max Altitude m", round(summary["max_altitude"], 2))
-
-            with col7:
-                st.metric("On-ground Ratio", round(summary["on_ground_ratio"], 3))
-
-            with col8:
-                st.metric("High-speed Ratio", round(summary["high_speed_ratio"], 3))
-
-            if st.button("Predict Next Traffic Window", type="primary"):
-                try:
-                    weights = np.array(global_model["weights"], dtype=float)
-                    bias = float(global_model["bias"])
-
-                    if len(features) != len(weights):
-                        st.error(
-                            f"Feature size mismatch. "
-                            f"The model expects {len(weights)} features, "
-                            f"but the dashboard generated {len(features)} features."
-                        )
-
-                    else:
-                        probability = sigmoid(np.dot(features, weights) + bias)
-                        prediction = 1 if probability >= 0.5 else 0
-
-                        st.markdown("### Prediction Result")
-
-                        if prediction == 1:
-                            st.error(
-                                f"🚨 Next window prediction for {selected_airspace}: HIGH TRAFFIC"
-                            )
-                        else:
-                            st.success(
-                                f"✅ Next window prediction for {selected_airspace}: LOW / NORMAL TRAFFIC"
-                            )
-
-                        st.metric("Prediction Probability", round(float(probability), 4))
-
-                        st.caption(
-                            "0 = Low / Normal next-window traffic | "
-                            "1 = High next-window traffic."
-                        )
-
-                except Exception as e:
-                    st.error(f"Prediction failed: {e}")
-
-            st.markdown("### Latest Events in Selected Airspace")
-            st.dataframe(airspace_df, use_container_width=True)
-
-
-st.markdown("---")
-st.caption("Built with Apache Kafka, OpenSky API, Python, Neo4j, Streamlit and Federated Learning.")
+    show(overview, show_overview, traffic)
+    show(live_map, show_map, traffic)
+    show(analytics, show_analytics, traffic)
+    show(learning, show_learning)
+    show(prediction, show_prediction)
+
+
+st.set_page_config(page_title="Flight Intelligence Dashboard", page_icon="✈️", layout="wide")
+st.markdown(STYLE + HERO, unsafe_allow_html=True)
+show_page()
