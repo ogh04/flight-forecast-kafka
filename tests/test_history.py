@@ -9,7 +9,7 @@ from datetime import date
 import numpy as np
 import pytest
 
-from scripts import import_history
+from scripts import export_flights, import_history
 from src.fl.evaluation.dataset import add_rows, read_dataset
 
 DAY = date(2026, 12, 1)
@@ -111,3 +111,10 @@ def test_a_cut_download_is_an_error_not_a_day_with_less_traffic(monkeypatch):
     monkeypatch.setattr(import_history.requests, "get", lambda *_, **__: FakeResponse(b"hel", announced=6))
     with pytest.raises(ConnectionError):
         import_history.Download(DAY).readall()
+
+
+def test_recorded_flights_are_cut_at_the_gaps_and_cross_the_pacific():
+    path = {0: (0, 3590), 1: (2, -3595), 3: (4, 0), 4: (5, 1), 5: (900, 1), 6: (901, 1)}
+    flights = export_flights.cut_flights(path)
+    assert [first for first, _ in flights] == [0, 3, 5]  # gap at frame 2, impossible jump at frame 5
+    assert export_flights.encode(*flights[0]) == b"\x00\x02\x00\x00\x06\x0e\x02\x0f"  # 15 steps east, not 7185 west

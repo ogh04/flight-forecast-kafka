@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>One hour ahead</title>
+<meta name="claude:search" content="Interactive web page about forecasting air traffic one hour ahead with Kafka and federated learning. An animated world map shows every recorded aircraft of one real day, with day and night, above a forecast chart that can be dragged through time. Below: test results drawn as rows of 100 aircraft, a new-region experiment, a day of broken data and a small Kafka crash simulation.">
+<meta name="description" content="An animated map of one real day of flights, and an honest test of a model that forecasts the traffic one hour ahead.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230e2a25'/%3E%3Cpath d='M5 22 14 13' stroke='%23fff' stroke-width='4' stroke-linecap='round'/%3E%3Cpath d='M18 9l9-0' stroke='%23ff5fae' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-mode="replay">
+
+<div class="band">
+  <header class="wide">
+    <strong>One hour ahead</strong>
+    <a href="#results">Results</a>
+    <a href="#new-region">New region</a>
+    <a href="#broken-part">Broken day</a>
+    <a href="#system">How it works</a>
+  </header>
+  <div class="wide" id="top">
+    <h1>How many planes will be in the sky in one hour?</h1>
+    <p id="intro">18 regions of the world train one model together. Each region keeps its flights and shares only what it learned. You are watching 17 December 2026, a day the model had never seen. Press a region, or drag the chart to travel in time.</p>
+  </div>
+</div>
+
+<div id="sky">
+  <canvas id="map" role="img" aria-label="World map with one short line for each aircraft in the air. The night side of the Earth is dark. The local hour is written along the top."></canvas>
+  <div id="loading">Loading 174,000 flights</div>
+</div>
+
+<div class="band instrument">
+  <div class="wide">
+    <div id="readings">
+      <button id="play" type="button" aria-label="Pause" data-playing="true"></button>
+      <div class="reading"><span>Time, UTC</span><output id="clock">06:00</output></div>
+      <div class="reading"><span>In the air now</span><output id="count-now">&ndash;</output></div>
+      <div class="reading model"><span id="next-label">Forecast for 07:00</span><output id="count-next">&ndash;</output></div>
+      <div class="reading" id="real-reading"><span>Forecast minus reality</span><output id="count-real">&ndash;</output></div>
+      <div id="mode" hidden>
+        <button type="button" data-mode="live" aria-pressed="true">Live</button>
+        <button type="button" data-mode="replay" aria-pressed="false">17 December</button>
+      </div>
+    </div>
+    <div class="chart-head">
+      <h2 id="chart-title" style="font-size:18px;letter-spacing:0">All regions</h2>
+      <p class="quiet"><i></i>what happened</p>
+      <p class="quiet model"><i></i>what the model said one hour before</p>
+    </div>
+    <svg id="forecast" role="slider" tabindex="0" aria-label="Time of the day" aria-valuemin="0" aria-valuemax="143" aria-valuenow="36"></svg>
+    <div id="regions" role="group" aria-label="Regions"></div>
+  </div>
+</div>
+
+<section class="part band" id="results">
+  <div class="wide">
+    <div class="head">
+      <h2>Our model is wrong by 7 planes in 100</h2>
+      <p>It learned on November 2026 and was tested once, on 20 days of December: 51,570 forecasts. Each line below is 100 planes. The ones that turned are the average error.</p>
+    </div>
+    <ol id="hundreds"></ol>
+    <div class="under">
+      <p>The hardest opponent is a simple guess: the change that usually happens at this hour. The model does better in <span data-n="test.regions_where_adapted_wins" data-d="0">14</span> of the 18 regions. The difference is small, but it is not luck. After a month of data, a region that learns alone is just as good. So why share?</p>
+      <details>
+        <summary>The error in each region</summary>
+        <table>
+          <thead><tr><th>Region</th><th>Aircraft</th><th>Best simple guess</th><th>Our model</th></tr></thead>
+          <tbody id="per-region"></tbody>
+        </table>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section class="part band" id="new-region">
+  <div class="wide">
+    <div class="stage">
+      <div class="text">
+        <h2>One day with help is worth three days alone</h2>
+        <p>Imagine a region that starts to record its flights today. After one day it knows too little to learn alone: the error is <span data-n="new_region.regions.average.alone.0">16.0</span>%. But it can receive the model of the 17 others and adapt it: <b><span data-n="new_region.regions.average.adapted.0">8.8</span>%</b>. A simple guess gives <span data-n="new_region.regions.average.usual_change.0">9.7</span>%.</p>
+      </div>
+      <svg id="learning" role="img" aria-label="Line chart. The error of a new region that learns alone, and with help from the other regions, after 1, 2, 3, 5, 7 and 14 days."></svg>
+    </div>
+    <div class="below">
+      <p>We played this scene for every region and every test day. After one or two days, help was better in all 18 regions. Alone, a region needs three days to reach <span data-n="new_region.regions.average.alone.2">8.7</span>%. After a week or two, the help makes no difference. The other regions prepared for this: they trained with the same short memory as a beginner.</p>
+      <label for="learner">Show the error of<select id="learner"></select></label>
+    </div>
+  </div>
+</section>
+
+<section class="part band" id="broken-part">
+  <div class="wide">
+    <div class="head">
+      <h2>On 18 December the world seemed to lose all its planes</h2>
+      <div class="text">
+        <p>They were still flying. The antennas that feed the open data stopped. With this day in an earlier test, our first model looked better than every simple guess. Without it, the advantage in America disappeared.</p>
+        <p>Now the program refuses a day when the world loses half of its aircraft in ten minutes. Airlines cannot do that. A broken antenna can.</p>
+      </div>
+    </div>
+    <svg id="broken" role="img" aria-label="Chart of the aircraft seen in the world on 17 and 18 December. On 18 December the number is lower all day and falls to almost zero before midnight."></svg>
+  </div>
+</section>
+
+<section class="part band" id="system" style="padding-bottom:0">
+  <div class="wide">
+    <h2>Kafka carries every flight, and any program can crash</h2>
+    <ol class="route">
+      <li><h3>Collect</h3><p>Every 90 seconds, a producer reads all the aircraft from OpenSky and sends one message per aircraft to Kafka. If OpenSky does not answer, nothing is invented.</p></li>
+      <li><h3>Check</h3><p>A filter removes old positions and puts broken messages aside, with the reason. Statistics, alerts and the Neo4j database read the clean flights.</p></li>
+      <li><h3>Learn in each region</h3><p>Each region has its own program and its own disk. It trains on its own traffic and sends nine numbers, never a flight.</p></li>
+      <li><h3>Share</h3><p>A server averages the numbers and sends one shared model back. Each region adapts it and publishes a forecast every ten minutes.</p></li>
+    </ol>
+  </div>
+</section>
+
+<div class="band instrument" id="crash">
+  <div class="wide">
+    <h3>Try it: crash the filter</h3>
+    <p class="quiet">A small simulation. Each stroke is a message in Kafka, the newest on the right. The grey ones are done.</p>
+    <svg id="log" role="img" aria-label="Messages waiting in Kafka, and the saved position of the filter"></svg>
+    <p id="story" aria-live="polite"></p>
+    <div class="controls">
+      <button type="button">Crash the filter</button>
+      <label><input type="checkbox" id="old-way">Use our first version</label>
+      <div class="counts">
+        <div class="reading"><span>Sent</span><output id="sent">0</output></div>
+        <div class="reading"><span>Counted</span><output id="counted">0</output></div>
+        <div class="reading"><span>Lost for ever</span><output id="lost">0</output></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="band" style="padding-bottom:clamp(44px,5vw,76px)">
+  <div class="wide facts">
+    <p>In the real test, the programs are stopped suddenly at the worst moment. Every region must still have exactly the right number of aircraft.</p>
+    <p>We put <b>27 bugs</b> in the code on purpose, one by one. The <b>90 automatic tests</b> found all of them.</p>
+    <p>A crashed program is replaced after <b>10 seconds</b>. The usual setting of Kafka is 45.</p>
+  </div>
+</div>
+
+<footer class="band">
+  <div class="wide">
+    <div class="text">
+      <p>Made by <b>Omar Ghilan</b>, Master in Artificial Intelligence and Digital Computing, FST B&eacute;ni Mellal.</p>
+      <p class="quiet">What this page cannot show: the federation is a simulation on one computer, open antennas do not see every aircraft, and one month of test is short. Positions on the map are rounded to about 5 km and have no name.</p>
+    </div>
+    <div>
+      <h3>Data and reading</h3>
+      <ul>
+        <li>Flights: <a href="https://www.adsb.lol/docs/open-data/historical/">adsb.lol history</a>, Open Database License. Live data: <a href="https://opensky-network.org">OpenSky Network</a>. Coastlines: Natural Earth.</li>
+        <li><a href="https://arxiv.org/abs/1602.05629">McMahan et al.</a>, the paper that introduced federated averaging.</li>
+        <li><a href="https://arxiv.org/abs/2108.07313">Cheng, Chadha and Duchi</a>, why adapting the shared model is a simple and strong method.</li>
+        <li><a href="https://arxiv.org/abs/2203.02954">Rodrigues</a>, why simple guesses must be in every transport forecast.</li>
+      </ul>
+    </div>
+  </div>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

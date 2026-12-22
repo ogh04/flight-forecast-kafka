@@ -1,0 +1,180 @@
+/* The colours come from cockpit screens: magenta is the planned route, so here it is the forecast.
+   White is the present, amber is a warning. The typeface, B612, was drawn for the same screens. */
+@font-face { font-family: "B612"; src: url("fonts/b612-latin-400-normal.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "B612"; src: url("fonts/b612-latin-700-normal.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+:root {
+  color-scheme: light dark;
+  --night: #0e2a25; --night-2: #1d443c; --on-night: #f3f8f5; --quiet-on-night: #a3bcb4; --rule-on-night: #35594f;
+  --bg: light-dark(#ffffff, #0a1f1b);
+  --soft: light-dark(#e4ebe8, #123029);
+  --ink: light-dark(#0e2a25, #f3f8f5);
+  --quiet: light-dark(#4d655e, #a3bcb4);
+  --rule: light-dark(#c4d1cc, #35594f);
+  --pale: light-dark(#bccbc5, #3f655a);
+  --forecast: light-dark(#c4006a, #ff5fae);
+  --amber: #ffb300;
+  /* The map keeps the same colours in both themes: it shows the real day and the real night. */
+  --day-sea: #d7e1dd; --day-land: #ffffff; --day-plane: #0e2a25;
+  --night-sea: #0e2a25; --night-land: #1d443c; --night-plane: #fff1c4;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; min-width: 0; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 "B612", "Segoe UI", system-ui, sans-serif; overflow-x: clip; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+h1, h2, h3, p, ol, ul { margin: 0; }
+h1 { font-size: clamp(30px, 3.62vw, 54px); line-height: 1.1; letter-spacing: -0.02em; text-wrap: balance; }
+h2 { font-size: clamp(27px, 3.5vw, 46px); line-height: 1.1; letter-spacing: -0.02em; max-width: 20ch; text-wrap: balance; }
+h3 { font-size: 18px; line-height: 1.35; }
+p { max-width: 64ch; }
+a { color: inherit; text-underline-offset: 3px; }
+button, select { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--forecast); outline-offset: 2px; }
+.band { padding-inline: max(4.4vw, 16px); }
+.wide { max-width: 1320px; margin-inline: auto; }
+.quiet { color: var(--quiet); }
+.text { display: grid; gap: 16px; align-content: start; }
+
+/* ---- first screen ---- */
+header { display: flex; flex-wrap: wrap; gap: 4px 26px; align-items: baseline; padding-block: 14px 0; }
+header strong { font-size: 17px; margin-right: auto; }
+header a { text-decoration: none; padding-block: 8px; font-size: 15px; }
+header a:hover { text-decoration: underline; text-decoration-thickness: 2px; }
+@media (max-width: 620px) { header { gap: 0 16px; } header strong { flex-basis: 100%; } header a { font-size: 14px; } }
+#top { padding-block: clamp(14px, 2vw, 26px) clamp(14px, 1.6vw, 20px); display: grid; gap: 10px; }
+#intro { max-width: 92ch; }
+
+#sky { position: relative; }
+#map { display: block; width: 100%; height: clamp(250px, 40vw, 620px); cursor: pointer; }
+#loading { position: absolute; left: 50%; bottom: 14px; translate: -50% 0; background: var(--night); color: var(--on-night); padding: 6px 16px; font-size: 14px; white-space: nowrap; }
+
+.instrument { background: var(--night); color: var(--on-night); --bg: var(--night); --ink: var(--on-night); --quiet: var(--quiet-on-night); --rule: var(--rule-on-night); --forecast: #ff5fae; padding-block: 16px 10px; }
+#readings { display: flex; flex-wrap: wrap; align-items: center; gap: 10px clamp(18px, 3.4vw, 52px); }
+#play { width: 52px; height: 52px; border: 0; border-radius: 50%; background: var(--ink); cursor: pointer; display: grid; place-items: center; flex: none; }
+#play::before { content: ""; width: 16px; height: 18px; background: var(--night); clip-path: polygon(8% 0, 100% 50%, 8% 100%); }
+#play[data-playing="true"]::before { clip-path: polygon(0 0, 35% 0, 35% 100%, 0 100%, 0 0, 65% 0, 100% 0, 100% 100%, 65% 100%, 65% 0); }
+[data-mode="live"] #play, [data-mode="live"] #real-reading { display: none; }
+.reading { display: grid; font-variant-numeric: tabular-nums; }
+.reading span { font-size: 14px; color: var(--quiet); }
+.reading output { font-size: clamp(23px, 2.7vw, 36px); font-weight: 700; line-height: 1.15; min-width: 4.2ch; }
+.reading.model output { color: var(--forecast); }
+#mode { margin-left: auto; display: flex; border: 1px solid var(--rule); }
+#mode[hidden] { display: none; }
+#mode button { border: 0; background: none; padding: 10px 18px; cursor: pointer; }
+#mode [aria-pressed="true"] { background: var(--ink); color: var(--night); }
+.chart-head { display: flex; flex-wrap: wrap; gap: 2px 24px; align-items: baseline; margin-top: 14px; }
+.chart-head p { font-size: 14px; }
+.chart-head i { display: inline-block; width: 22px; height: 3px; vertical-align: 4px; margin-right: 7px; background: var(--ink); }
+.chart-head .model i { background: var(--forecast); }
+#forecast { cursor: ew-resize; touch-action: pan-y; }
+[data-mode="live"] #forecast { cursor: default; }
+#regions { display: flex; overflow-x: auto; margin-top: 6px; scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
+#regions button { flex: none; min-height: 46px; border: 0; border-top: 3px solid var(--rule); background: none; padding: 8px 16px; cursor: pointer; color: var(--quiet); }
+#regions button:hover { color: var(--ink); border-color: var(--ink); }
+#regions [aria-pressed="true"] { color: var(--ink); border-color: var(--forecast); font-weight: 700; }
+
+/* ---- charts ---- */
+svg { display: block; width: 100%; overflow: visible; }
+svg text { font: 13px "B612", "Segoe UI", system-ui, sans-serif; fill: var(--quiet); }
+svg .grid { stroke: var(--rule); }
+svg .line { fill: none; stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+svg .real { stroke: var(--ink); }
+svg .model { stroke: var(--forecast); }
+svg .soon { stroke: var(--rule); stroke-width: 1.5; }
+svg .rule { stroke: var(--quiet); stroke-dasharray: 2 6; }
+svg .now { stroke: var(--ink); stroke-width: 1; }
+svg .gain { fill: var(--forecast); fill-opacity: 0.16; stroke: none; }
+svg .dot { stroke: var(--bg); stroke-width: 2; }
+svg .dot.real { fill: var(--ink); }
+svg .dot.model { fill: var(--forecast); }
+svg .label { stroke: none; font-size: 15px; font-weight: 700; }
+svg .label.real { fill: var(--ink); }
+svg .label.model { fill: var(--forecast); }
+svg .label.rule { fill: var(--quiet); font-weight: 400; }
+
+section.part { padding-block: clamp(48px, 6.6vw, 100px); }
+
+/* ---- results: 100 aircraft per line ---- */
+#results .head { display: grid; gap: 18px 60px; }
+@media (min-width: 900px) { #results .head { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); align-items: end; } }
+#hundreds { list-style: none; padding: 0; margin-top: clamp(28px, 3.6vw, 52px); }
+#hundreds li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 20px; padding-block: 13px; border-top: 1px solid var(--rule); align-items: center; }
+#hundreds b { font-size: clamp(20px, 2.2vw, 28px); font-variant-numeric: tabular-nums; text-align: right; line-height: 1; }
+#hundreds svg { grid-column: 1 / -1; height: 26px; }
+@media (min-width: 900px) { #hundreds li { grid-template-columns: 300px minmax(0, 1fr) 92px; } #hundreds svg { grid-column: auto; order: 1; } #hundreds b { order: 2; } }
+#hundreds path { stroke-width: 2.4; stroke-linecap: round; fill: none; }
+#hundreds .right { stroke: var(--pale); }
+#hundreds .wrong { stroke: var(--ink); }
+#hundreds .ours .wrong { stroke: var(--forecast); }
+#hundreds .ours span, #hundreds .ours b { color: var(--forecast); font-weight: 700; }
+.under { display: grid; gap: 18px 60px; margin-top: 26px; }
+@media (min-width: 900px) { .under { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); } }
+details { border-top: 1px solid var(--rule); }
+summary { cursor: pointer; padding-block: 12px; min-height: 44px; font-weight: 700; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 9px 8px; border-bottom: 1px solid var(--rule); font-weight: 400; }
+th { font-size: 14px; color: var(--quiet); vertical-align: bottom; }
+th:first-child, td:first-child { text-align: left; padding-left: 0; }
+td.win { color: var(--forecast); font-weight: 700; }
+@media (max-width: 600px) { table { font-size: 14px; } th, td { padding-inline: 5px; } }
+
+/* ---- new region: the text sits in the empty part of the chart ---- */
+#new-region { background: var(--soft); }
+.stage { position: relative; }
+.stage .text { margin-bottom: 26px; }
+@media (min-width: 1000px) { .stage .text { position: absolute; right: 0; top: 34px; width: 66%; margin: 0; z-index: 1; } .stage h2 { max-width: none; } }
+.below { display: grid; gap: 18px 60px; margin-top: 26px; align-items: start; }
+@media (min-width: 900px) { .below { grid-template-columns: minmax(0, 1fr) auto; } }
+label { display: grid; gap: 4px; font-size: 14px; color: var(--quiet); justify-items: start; }
+select { min-height: 46px; font-size: 16px; padding: 8px 12px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); max-width: 100%; border-radius: 0; }
+
+/* ---- the broken day ---- */
+#broken-part { background: var(--amber); padding-bottom: 0; --ink: #0e2a25; --quiet: #0e2a25; --rule: #0e2a2533; --bg: var(--amber); color: #0e2a25; }
+#broken-part .head { display: grid; gap: 16px 60px; }
+@media (min-width: 900px) { #broken-part .head { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); } }
+#broken { margin-top: 20px; }
+#broken .before { stroke: #0e2a25; stroke-dasharray: 2 6; }
+#broken .seen { fill: #0e2a25; stroke: none; }
+#broken .label { fill: #0e2a25; }
+#broken .label.inside { fill: var(--amber); }
+
+/* ---- how it works ---- */
+.route { list-style: none; padding: 0; margin-top: clamp(30px, 4vw, 56px); display: grid; gap: 0; }
+.route li { position: relative; display: grid; gap: 6px; align-content: start; padding: 0 0 30px 38px; }
+.route li::before { content: ""; position: absolute; left: 9px; top: 12px; bottom: -8px; width: 3px; background: var(--forecast); }
+.route li:last-child::before { display: none; }
+.route li::after { content: ""; position: absolute; left: 0; top: 2px; width: 21px; height: 21px; background: var(--forecast); clip-path: polygon(50% 0, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0 50%, 38% 38%); outline: 0; }
+@media (min-width: 900px) {
+  .route { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .route li { padding: 40px 30px 0 0; }
+  .route li::before { left: 10px; right: -10px; top: 10px; bottom: auto; width: auto; height: 3px; }
+}
+#crash { margin-top: clamp(44px, 5vw, 76px); padding-block: 28px 24px; }
+#crash .wide { display: grid; gap: 14px; }
+#crash h3 { font-size: clamp(20px, 2.1vw, 27px); }
+#log { height: 96px; }
+#log .read { stroke: var(--rule-on-night); }
+#log .waiting { stroke: var(--on-night); }
+#log .lost { stroke: var(--amber); }
+#log path { stroke-width: 3; stroke-linecap: round; fill: none; }
+#log .saved { fill: #ff5fae; stroke: none; }
+.controls { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; }
+#crash button { min-height: 48px; padding: 10px 22px; border: 0; background: var(--amber); color: #0e2a25; font-weight: 700; cursor: pointer; }
+#crash button:disabled { background: var(--rule-on-night); color: var(--on-night); cursor: default; }
+.controls label { display: flex; gap: 10px; align-items: center; font-size: 16px; color: var(--ink); min-height: 44px; cursor: pointer; }
+.controls input { width: 22px; height: 22px; accent-color: var(--amber); }
+.counts { margin-left: auto; display: flex; gap: 10px 34px; flex-wrap: wrap; }
+.counts output { font-size: 26px; min-width: 3ch; }
+.counts .bad { color: var(--amber); }
+#story { min-height: 1.6em; }
+
+.facts { display: grid; gap: 22px 60px; padding-block: clamp(36px, 4.4vw, 64px) 0; }
+@media (min-width: 760px) { .facts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+footer { background: var(--night); color: var(--on-night); --quiet: var(--quiet-on-night); padding-block: 48px 60px; }
+footer .wide { display: grid; gap: 28px 60px; }
+@media (min-width: 900px) { footer .wide { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); } }
+footer ul { padding-left: 18px; margin-top: 8px; }
+footer li { margin-block: 6px; }
+#broken svg .inside, #broken .line.inside { stroke: none; }
