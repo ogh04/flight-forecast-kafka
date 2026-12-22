@@ -80,7 +80,7 @@ def test_an_incomplete_snapshot_is_ignored():
 
 
 def test_the_store_survives_a_restart_and_refuses_duplicates(tmp_path):
-    window = Window(600, 42.0, 0.1, 6)
+    window = Window(600, 42.0, 6)
     assert WindowStore(tmp_path, "europe").save(window)
     after_restart = WindowStore(tmp_path, "europe")
     assert after_restart.windows == {600: window}

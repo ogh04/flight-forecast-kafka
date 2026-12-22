@@ -22,7 +22,7 @@ from src.common.kafka_io import (
 from src.common.snapshots import SnapshotAssembler
 from src.common.topics import GLOBAL_MODEL, LOCAL_MODELS, PREDICTIONS, region_topic
 from src.config.settings import settings
-from src.fl.model_utils import MODEL_VERSION, Preparation, make_sample, make_samples, predict_proba, train
+from src.fl.model_utils import ADAPT_PULL, MODEL_VERSION, ROUND_PULL, Samples, make_samples, predict, train
 from src.fl.windows import Window, WindowBuilder, WindowStore
 
 
@@ -47,19 +47,17 @@ class FederatedClient:
             window = None  # already known
         return snapshot[0], window
 
-    def _training_samples(self) -> list:
-        samples = make_samples(self.store.windows, self.region, settings.window_seconds, settings.horizon_windows)
-        return [s for s in samples if s.traffic_later is not None]
+    def _samples(self) -> Samples:
+        return make_samples(self.store.windows, settings.window_seconds, settings.horizon_windows)
 
     def make_update(self) -> dict | None:
         """Train from the global model. None if there is nothing new to do or not enough data."""
         if self.model is None or self.answered == self.model["model_id"]:
             return None
-        samples = self._training_samples()
+        samples = self._samples().known()
         if len(samples) < settings.min_train_samples:
             return None
-        prepared = Preparation.fit(samples)
-        weights, bias = train(prepared.X(samples), prepared.y(samples), self.model["weights"], self.model["bias"])
+        weights, bias = train(samples, np.array(self.model["weights"]), self.model["bias"], ROUND_PULL)
         self.answered = self.model["model_id"]
         return {
             "version": MODEL_VERSION,
@@ -71,24 +69,24 @@ class FederatedClient:
         }
 
     def predict(self, window: Window) -> dict | None:
-        """Will the region be busy one hour after this window?"""
-        samples = self._training_samples()
-        if self.model is None or self.model["round"] == 0 or len(samples) < settings.min_train_samples:
+        """How many aircraft one hour after this window?
+
+        The shared model is first adapted to this region. The adapted weights stay here. A region
+        with one day of data already receives a forecast: this is the value of the federation.
+        """
+        if self.model is None or self.model["round"] == 0:
             return None
-        now = make_sample(
-            self.store.windows, window.start, self.region, settings.window_seconds, settings.horizon_windows
-        )
-        if now is None:
-            return None
-        prepared = Preparation.fit(samples)
-        probability = predict_proba(prepared.X([now]), np.array(self.model["weights"]), self.model["bias"])[0]
+        samples = self._samples()
+        now = samples.where(samples.start == window.start)
+        if len(now) == 0:
+            return None  # less than one day of history, or a gap in the last 30 minutes
+        adapted = train(samples.known(), np.array(self.model["weights"]), self.model["bias"], ADAPT_PULL)
         return {
             "region": self.region,
             "window_start": window.start,
             "target_start": window.start + settings.horizon_windows * settings.window_seconds,
             "traffic_now": round(window.traffic, 1),
-            "busy_limit": round(prepared.busy_limit, 1),
-            "busy_probability": round(float(probability), 3),
+            "traffic_forecast": round(float(predict(now, *adapted)[0]), 1),
             "model_round": self.model["round"],
         }
 

@@ -6,11 +6,11 @@ import json
 import tarfile
 from datetime import date
 
+import numpy as np
 import pytest
 
 from scripts import import_history
-from src.common.areas import FL_REGIONS
-from src.fl.windows import Window
+from src.fl.evaluation.dataset import add_rows, read_dataset
 
 DAY = date(2026, 12, 1)
 DAY_START = 1_796_083_200
@@ -37,7 +37,7 @@ def archive(*files: tuple[str, bytes]) -> bytes:
 
 
 @pytest.fixture
-def windows(monkeypatch):
+def counts(monkeypatch):
     content = archive(
         # Over Paris at 00:00:50, then silence: only the picture of 00:01:00 can use this position.
         trace("a1", [(50, PARIS, 30_000)]),
@@ -50,27 +50,45 @@ def windows(monkeypatch):
     return import_history.read_day(DAY)
 
 
-def test_each_aircraft_is_counted_where_it_was_at_that_moment(windows):
-    first = {region: windows[region][0] for region in FL_REGIONS}
-    assert first["europe"].start == DAY_START
-    assert first["europe"].traffic == pytest.approx(2 / 5)  # a1 at 00:01 and a2 at 00:05, over 5 pictures
-    assert first["europe"].on_ground_share == pytest.approx(1 / 5)  # a2 alone and on the ground at 00:03
-    assert first["africa_middle_east"].traffic == pytest.approx(1 / 5)  # unknown altitude is still a flight
-    assert first["america"].traffic == 0
+def test_each_aircraft_is_counted_where_it_was_at_that_moment(counts):
+    assert counts["france"][0] == pytest.approx(2 / 5)  # a1 at 00:01 and a2 at 00:05, over 5 pictures
+    assert counts["morocco"][0] == pytest.approx(1 / 5)  # unknown altitude is still a flight
+    assert counts["world"][0] == pytest.approx(3 / 5)
+    assert counts["gulf"][0] == 0
 
 
-def test_a_day_has_144_windows_and_old_positions_are_forgotten(windows):
-    assert [len(windows[region]) for region in FL_REGIONS] == [144] * 3
-    assert all(window.traffic == 0 for region in FL_REGIONS for window in windows[region][1:])
+def test_a_day_has_144_windows_and_old_positions_are_forgotten(counts):
+    assert {len(values) for values in counts.values()} == {144}
+    assert all(values[1:].sum() == 0 for values in counts.values())
 
 
 def test_a_day_where_the_antennas_failed_is_refused():
-    normal = {region: [Window(i, 100, 0.1, 5) for i in range(144)] for region in FL_REGIONS}
+    normal = np.full(144, 8000.0)
     assert import_history.is_complete(normal)
-    one_region_closes = normal | {"europe": [Window(i, 100 if i < 140 else 0, 0.1, 5) for i in range(144)]}
-    assert import_history.is_complete(one_region_closes)  # possible: the airspace of one region can close
-    failure = {region: [Window(i, 100 if i < 140 else 5, 0.1, 5) for i in range(144)] for region in FL_REGIONS}
-    assert not import_history.is_complete(failure)
+    assert not import_history.is_complete(np.where(np.arange(144) < 140, normal, 400))
+
+
+def test_the_download_is_tried_again(monkeypatch, counts):
+    answers = iter([ConnectionError("cut"), counts])
+
+    def count_day(day):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(import_history, "count_day", count_day)
+    monkeypatch.setattr(import_history.time, "sleep", lambda seconds: None)
+    assert import_history.read_day(DAY) is counts
+
+
+def test_the_dataset_file_can_be_read_again(tmp_path, counts):
+    path = tmp_path / "data.csv"
+    add_rows(DAY_START, counts, path)
+    add_rows(DAY_START + 86_400, counts, path)
+    france = read_dataset(path)["france"]
+    assert len(france) == 288
+    assert france[DAY_START].traffic == france[DAY_START + 86_400].traffic == 0.4
 
 
 class FakeResponse:

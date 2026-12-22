@@ -70,6 +70,7 @@ class Pipeline:
             "DATA_DIR": str(folder),
             "ROUND_SECONDS": "0.2",
             "ROUND_TIMEOUT_SECONDS": "3",
+            "MIN_TRAIN_SAMPLES": "10",
         }
         self.running: dict[str, subprocess.Popen] = {}
 
@@ -115,7 +116,7 @@ def server():
 def test_nothing_is_lost_or_counted_twice(tmp_path, server):
     pipeline = Pipeline(server, tmp_path)
     producer = kafka_io.SafeProducer()
-    snapshots = make_snapshots(130)
+    snapshots = make_snapshots(200)
 
     try:
         for name in PROGRAMS:
@@ -123,15 +124,15 @@ def test_nothing_is_lost_or_counted_twice(tmp_path, server):
                 pipeline.start(name)
 
         producer.send(RAW, b"this is not JSON")
-        for first in (0, 50):
-            for snapshot, _ in snapshots[first : first + 25]:
+        for first in (0, 90):
+            for snapshot, _ in snapshots[first : first + 45]:
                 publish(snapshot, producer)
             # Worst moment for the client: its last window is still open, only in memory.
-            wait_for(lambda done=first + 24: len(WindowStore(tmp_path, "europe").windows) >= done)
+            wait_for(lambda done=first + 44: len(WindowStore(tmp_path, "europe").windows) >= done)
             time.sleep(1)
             pipeline.crash("europe")
             # Worst moment for the filter: it has work waiting.
-            for snapshot, _ in snapshots[first + 25 : first + 50]:
+            for snapshot, _ in snapshots[first + 45 : first + 90]:
                 publish(snapshot, producer)
             pipeline.crash("filter")
             pipeline.start("filter")
@@ -142,7 +143,7 @@ def test_nothing_is_lost_or_counted_twice(tmp_path, server):
         wait_for(lambda: any(len(m["clients"]) == 3 for m in kafka_io.read_last(GLOBAL_MODEL, 1)))
 
         # Worst moment for the statistics: only half of the snapshot has arrived.
-        cut = snapshots[100][0]
+        cut = snapshots[180][0]
         for flight in cut.flights:
             producer.send(RAW, flight, key=flight["icao24"])
         producer.flush()
@@ -151,17 +152,17 @@ def test_nothing_is_lost_or_counted_twice(tmp_path, server):
         pipeline.start("analytics")
         publish(Snapshot(cut.time, []), producer)  # the end markers
 
-        for snapshot, _ in snapshots[101:]:
+        for snapshot, _ in snapshots[181:]:
             publish(snapshot, producer)
-        wait_for(lambda: len(kafka_io.read_last(ANALYTICS, 500)) >= 130)
+        wait_for(lambda: len(kafka_io.read_last(ANALYTICS, 500)) >= 200)
 
         # Every window, in every region, has exactly the true number of aircraft.
         # The last window is still open, so it is not in the files yet.
         for region in FL_REGIONS:
             expected = {s.time: truth[region] for s, truth in snapshots[:-1]}
-            wait_for(lambda region=region: len(WindowStore(tmp_path, region).windows) >= 129)
+            wait_for(lambda region=region: len(WindowStore(tmp_path, region).windows) >= 199)
             assert {t: w.traffic for t, w in WindowStore(tmp_path, region).windows.items()} == expected
-            assert len(WindowStore(tmp_path, region).path.read_text().splitlines()) == 129
+            assert len(WindowStore(tmp_path, region).path.read_text().splitlines()) == 199
 
         # After a crash some statistics are published again. That is fine if they are identical:
         # Neo4j stores them by time, so the second one replaces the first one.

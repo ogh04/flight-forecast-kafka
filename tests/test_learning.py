@@ -2,19 +2,13 @@ import numpy as np
 import pytest
 from synthetic import constant, daily_cycle
 
+from scripts.run_study import interval
 from src.common.areas import FL_REGIONS
 from src.config.settings import settings
 from src.fl.client.local_trainer import FederatedClient
-from src.fl.evaluation.evaluate_models import evaluate, same_hour_yesterday, split
-from src.fl.model_utils import (
-    FEATURES,
-    MODEL_VERSION,
-    Preparation,
-    Sample,
-    balanced_accuracy,
-    federated_average,
-    make_samples,
-)
+from src.fl.evaluation.evaluate_models import evaluate, same_as_yesterday, split, train_federated
+from src.fl.evaluation.new_region import one_day
+from src.fl.model_utils import FEATURES, MODEL_VERSION, federated_average, make_samples, train
 from src.fl.server.model_aggregator import Round, make_model
 from src.fl.windows import Window, WindowStore
 
@@ -86,66 +80,112 @@ def test_a_round_ends_with_everybody_or_with_a_quorum_after_the_timeout():
 # --- Client -------------------------------------------------------------------
 
 
-def test_the_client_trains_once_per_global_model(tmp_path):
-    store = WindowStore(tmp_path, "europe")
-    store.windows = daily_cycle("europe", days=2)
+def new_client(folder, days: int, trained: bool = False) -> FederatedClient:
+    store = WindowStore(folder, "europe")
+    store.windows = daily_cycle("europe", days=days)
     client = FederatedClient("europe", store)
-    assert client.make_update() is None  # no global model yet
     client.model = new_round().model
+    if trained:
+        others = {r: make_samples(daily_cycle(r, days=9), 600, 6).known() for r in ("america", "africa_middle_east")}
+        weights, bias = train_federated(others)
+        client.model |= {"round": 7, "weights": weights.tolist(), "bias": bias}
+    return client
+
+
+def test_the_client_trains_once_per_global_model(tmp_path):
+    client = new_client(tmp_path, days=2)
     first = client.make_update()
     assert first["samples"] >= settings.min_train_samples
     assert client.make_update() is None  # the same model is not trained twice
     assert new_round().add(first, now=0)
-
-
-def test_the_client_shares_no_flight_and_no_window(tmp_path):
-    store = WindowStore(tmp_path, "europe")
-    store.windows = daily_cycle("europe", days=2)
-    client = FederatedClient("europe", store)
-    client.model = new_round().model
-    assert set(client.make_update()) == {"version", "client", "base_model", "samples", "weights", "bias"}
-
-
-def test_the_client_waits_when_it_has_too_little_data(tmp_path):
-    store = WindowStore(tmp_path, "europe")
-    store.windows = dict(list(daily_cycle("europe", days=1).items())[:30])
-    client = FederatedClient("europe", store)
-    client.model = new_round().model
+    client.model = None
     assert client.make_update() is None
 
 
-# --- Samples and evaluation -----------------------------------------------------
+def test_the_client_shares_no_flight_and_no_window(tmp_path):
+    update = new_client(tmp_path, days=2).make_update()
+    assert set(update) == {"version", "client", "base_model", "samples", "weights", "bias"}
+    assert len(update["weights"]) == len(FEATURES)
 
 
-def test_a_gap_is_skipped_not_filled_with_zero():
-    windows = daily_cycle("europe", days=1)
-    complete = len(make_samples(windows, "europe", 600, 6))
-    del windows[600 * 50]
-    samples = make_samples(windows, "europe", 600, 6)
-    assert len(samples) == complete - 2  # as "now" and as "30 minutes ago"
-    assert next(s for s in samples if s.start == 600 * 44).traffic_later is None
+def test_a_new_region_cannot_train_after_one_day_but_already_receives_a_forecast(tmp_path):
+    client = new_client(tmp_path, days=1, trained=True)
+    windows = client.store.windows
+    windows |= {86_400 + s: Window(86_400 + s, windows[s].traffic, 6) for s in range(0, 3600, 600)}
+    last = windows[max(windows)]
+    assert client.make_update() is None  # too few examples
+    forecast = client.predict(last)
+    assert forecast["target_start"] == last.start + 3600
+    tomorrow = windows[last.start + 3600 - 86_400].traffic  # the synthetic days look alike
+    assert forecast["traffic_forecast"] == pytest.approx(tomorrow, rel=0.15)
+
+
+def test_no_forecast_before_the_first_round(tmp_path):
+    client = new_client(tmp_path, days=2)
+    assert client.predict(client.store.windows[max(client.store.windows)]) is None
+
+
+# --- Samples ------------------------------------------------------------------
+
+
+def test_the_inputs_never_look_at_the_future():
+    windows = daily_cycle("europe", days=9)
+    now = 8 * 86_400
+    changed = {s: Window(s, w.traffic * 3, 6) if s > now else w for s, w in windows.items()}
+    first, second = make_samples(windows, 600, 6), make_samples(changed, 600, 6)
+    known = first.start <= now
+    assert known.sum() > 1000
+    assert np.array_equal(first.X[known], second.X[known])
+    assert not np.array_equal(first.X[~known], second.X[~known])  # the test itself can see a change
+
+
+def test_a_gap_stays_unknown_and_is_not_zero():
+    windows = daily_cycle("europe", days=3)
+    complete = make_samples(windows, 600, 6)
+    gap = 600 * 300
+    del windows[gap]
+    samples = make_samples(windows, 600, 6)
+    assert gap not in samples.start
+    assert gap + 1800 not in samples.start  # needed as "30 minutes ago"
+    assert len(samples) == len(complete) - 2
+    assert np.isnan(samples.later[samples.start == gap - 3600]).all()
+    assert np.abs(samples.X).max() < 1  # a zero in the middle would give an enormous change
+
+
+def test_a_short_memory_uses_only_the_last_days():
+    windows = daily_cycle("europe", days=9)
+    only_yesterday = make_samples(windows, 600, 6, memory=1)
+    names = dict(zip(FEATURES, only_yesterday.X.T, strict=True))
+    assert np.array_equal(names["usual_change"], names["change_yesterday"])
+    assert np.array_equal(names["usual_change"], names["change_last_week"])
+
+
+# --- Training -----------------------------------------------------------------
+
+
+def test_the_price_decides_how_far_a_client_goes():
+    samples = make_samples(daily_cycle("europe", days=9), 600, 6).known()
+    received = np.full(len(FEATURES), 0.3)
+    distance = [np.abs(train(samples, received, 0.0, pull)[0] - received).sum() for pull in (1, 100, 1e9)]
+    assert distance[0] > distance[1] > distance[2]
+    assert distance[2] == pytest.approx(0, abs=1e-4)
+
+
+def test_no_example_changes_nothing():
+    """A new region without any example uses the shared model as it is."""
+    empty = make_samples({}, 600, 6)
+    weights, bias = train(empty, np.arange(float(len(FEATURES))), 0.5, 100)
+    assert (weights == np.arange(len(FEATURES))).all() and bias == 0.5
+
+
+# --- Evaluation ---------------------------------------------------------------
 
 
 def test_training_never_sees_the_test_period():
-    samples = make_samples(daily_cycle("europe", days=5), "europe", 600, 6)
+    samples = make_samples(daily_cycle("europe", days=5), 600, 6).known()
     cut = 3 * 86_400
     past, future = split(samples, cut, gap=3600)
-    assert max(s.start for s in past) + 3600 < cut <= min(s.start for s in future)
-
-    changed = {t: w for t, w in daily_cycle("europe", days=5).items() if t < cut}
-    past_only, _ = split(make_samples(changed, "europe", 600, 6), cut, gap=3600)
-    assert Preparation.fit(past).busy_limit == Preparation.fit(past_only).busy_limit
-
-
-def test_always_the_same_answer_scores_one_half():
-    y = np.array([1.0] * 95 + [0.0] * 5)
-    assert balanced_accuracy(y, np.ones(100)) == 0.5  # normal accuracy would say 95%
-
-
-def test_no_score_for_a_sky_that_never_changes():
-    """The old evaluation gave 1.0000 here."""
-    report = evaluate({region: constant(region, days=10) for region in FL_REGIONS})
-    assert {r["status"] for r in report["regions"].values()} == {"refused"}
+    assert past.start.max() + 3600 < cut <= future.start.min()
 
 
 def test_no_score_with_too_little_data():
@@ -156,17 +196,41 @@ def test_no_score_with_too_little_data():
 
 def test_the_model_learns_a_daily_cycle():
     """Synthetic traffic: this proves that the code can learn, not that real traffic is predictable."""
-    report = evaluate({region: daily_cycle(region, days=10) for region in FL_REGIONS})
+    report = evaluate({region: daily_cycle(region, days=14, noise=0.03) for region in FL_REGIONS})
     for result in report["regions"].values():
-        scores = result["balanced_accuracy"]
-        assert scores["federated"] > scores["rule_same_as_now"] > scores["rule_always_the_same"] == 0.5
-        assert abs(scores["federated"] - scores["centralized"]) < 0.05
+        error = result["error_percent"]
+        assert error["adapted"] < error["usual_change"] < error["same_as_now"]
+        assert abs(error["adapted"] - error["all_data_together"]) < 0.5
+
+
+def test_a_constant_sky_has_no_error_to_correct():
+    """The first version of the project gave a perfect score here. Now the simple rule is perfect too."""
+    report = evaluate({region: constant(region, days=10) for region in FL_REGIONS})
+    for result in report["regions"].values():
+        assert result["error_percent"]["same_as_now"] == result["error_percent"]["adapted"] == 0
 
 
 def test_the_rule_of_yesterday_looks_exactly_24_hours_before_the_target():
-    hour, day = 3600, 86_400
-    windows = {start: Window(start, traffic, 0.0, 5) for start, traffic in [(hour, 90), (day, 10), (day + hour, 95)]}
-    sample = Sample(day, np.zeros(len(FEATURES)), traffic_now=10, traffic_later=None)
-    assert same_hour_yesterday([sample], windows, hour, busy_limit=50).tolist() == [True]  # 90, not 10
-    del windows[hour]
-    assert same_hour_yesterday([sample], windows, hour, busy_limit=50).tolist() == [False]  # unknown: same as now
+    windows = daily_cycle("europe", days=3)
+    samples = make_samples(windows, 600, 6).known()
+    expected = [windows[int(s) + 3600 - 86_400].traffic for s in samples.start]
+    assert same_as_yesterday(samples, windows, 3600).tolist() == expected
+
+
+def test_the_new_region_never_uses_its_older_days():
+    windows = {region: daily_cycle(region, days=12) for region in FL_REGIONS}
+    day = 10 * 86_400
+    shared = train_federated({r: make_samples(w, 600, 6).known() for r, w in windows.items() if r != "europe"})
+    changed = {s: w if s >= day - 2 * 86_400 else Window(s, 1.0, 6) for s, w in windows["europe"].items()}
+    first, second = (one_day(w, day, 2, shared, 600, 6) for w in (windows["europe"], changed))
+    assert all(np.array_equal(first[name], second[name]) for name in first)
+    assert len(first["real"]) == 144
+
+
+def test_the_interval_knows_when_a_difference_is_luck():
+    rng = np.random.default_rng(1)
+    real = np.full((3, 20), 1000.0)
+    same = interval(rng.normal(50, 10, real.shape), rng.normal(50, 10, real.shape), real)
+    better = interval(rng.normal(30, 5, real.shape), rng.normal(50, 5, real.shape), real)
+    assert same[0] < 0 < same[1]
+    assert better[1] < 0

@@ -64,7 +64,7 @@ def test_only_the_newest_state_of_an_aircraft_is_written(snapshot):
     assert len(database.rows(SAVE_EVENTS)[0]) == 2  # the history keeps both
 
 
-def test_history_is_kept_only_for_the_dashboard_airspaces(snapshot):
+def test_history_is_kept_only_for_a_few_countries(snapshot):
     over_japan = snapshot.flights[0] | {"icao24": "japan", "latitude": 35.7, "longitude": 139.7}
     database = FakeNeo4j()
     Storage(Neo4jHandler(database)).handle(messages([over_japan]))

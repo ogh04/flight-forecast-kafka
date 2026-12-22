@@ -25,7 +25,7 @@ MERGE (c:Country {name: row.origin_country})
 MERGE (a)-[:ORIGIN_FROM]->(c)
 """
 
-# The history, only for the airspaces of the dashboard. MERGE on a fixed id: no duplicates.
+# The history, only for a few countries (see AIRSPACES). MERGE on a fixed id: no duplicates.
 SAVE_EVENTS = """
 UNWIND $rows AS row
 MATCH (a:Aircraft {icao24: row.icao24})

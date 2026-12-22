@@ -2,7 +2,7 @@
 
 import logging
 
-from src.common.areas import in_dashboard_airspace
+from src.common.areas import keeps_history
 from src.common.kafka_io import from_json, make_consumer, run_batches, setup_logging, stop_on_signal
 from src.common.topics import ANALYTICS, FILTERED
 from src.config.settings import settings
@@ -27,7 +27,7 @@ class Storage:
             if message.topic() == ANALYTICS:
                 snapshots.append(value)
             elif value["type"] == "flight":
-                value["keep_history"] = in_dashboard_airspace(value["latitude"], value["longitude"])
+                value["keep_history"] = keeps_history(value["latitude"], value["longitude"])
                 flights.append(value)
 
         # If Neo4j is down this raises, the batch is not committed, and it is read again later.

@@ -10,7 +10,6 @@ from statistics import fmean
 class Window:
     start: int  # Unix time of the beginning of the window
     traffic: float  # average number of aircraft in the air at the same moment
-    on_ground_share: float  # between 0 and 1
     snapshots: int  # how many pictures of the sky were used
 
 
@@ -25,25 +24,17 @@ class WindowBuilder:
         self.seconds = seconds
         self._start: int | None = None
         self._airborne: list[int] = []
-        self._ground_share: list[float] = []
 
     def add(self, time: int, flights: list[dict]) -> Window | None:
         """Add a snapshot. Returns the previous window when this snapshot starts a new one."""
         start = time - time % self.seconds
         finished = None
         if self._start is not None and start != self._start:
-            finished = Window(
-                self._start,
-                fmean(self._airborne),
-                fmean(self._ground_share),
-                len(self._airborne),
-            )
-            self._airborne, self._ground_share = [], []
+            finished = Window(self._start, fmean(self._airborne), len(self._airborne))
+            self._airborne = []
 
         self._start = start
-        on_ground = sum(flight["on_ground"] for flight in flights)
-        self._airborne.append(len(flights) - on_ground)
-        self._ground_share.append(on_ground / len(flights) if flights else 0.0)
+        self._airborne.append(sum(not flight["on_ground"] for flight in flights))
         return finished
 
 

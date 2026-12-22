@@ -1,12 +1,12 @@
-"""Build traffic windows from past days, so that we do not have to wait for days of live data.
+"""Build traffic windows from past days, so that we do not have to wait for weeks of live data.
 
-python -m scripts.import_history 2026-12-01 2026-12-21
+python -m scripts.import_history 2026-11-01 2026-12-21
 
 Source: the daily history of adsb.lol (Open Database License, https://www.adsb.lol/docs/open-data/historical/).
 One day is about 3.5 GB. It is read during the download and never stored: we keep only the counts.
 
-The result goes to datasets/adsb_lol and is never mixed with the live data, because adsb.lol and OpenSky
-do not have the same antennas, so they do not see exactly the same number of aircraft.
+The result is one small file, datasets/adsb_lol.csv. It is never mixed with the live data, because
+adsb.lol and OpenSky do not have the same antennas, so they do not see the same number of aircraft.
 """
 
 import gzip
@@ -15,28 +15,28 @@ import logging
 import re
 import sys
 import tarfile
+import time
 from datetime import UTC, date, datetime, timedelta
 from multiprocessing import Pool
-from pathlib import Path
 
 import numpy as np
 import requests
 
-from src.common.areas import FL_REGIONS, region_of
+from src.common.areas import STUDY_REGIONS, region_of
 from src.common.kafka_io import setup_logging
-from src.config.settings import settings
 from src.consumers.filter_consumer import MAX_POSITION_AGE
-from src.fl.windows import Window, WindowStore
+from src.fl.evaluation.dataset import COLUMNS, DATASET, REFUSED_DAYS, add_rows, read_dataset
 
 log = logging.getLogger("history")
 
-FOLDER = Path("datasets/adsb_lol")
 URL = "https://github.com/adsblol/globe_history_{day:%Y}/releases/download/{tag}/{tag}.tar.{part}"
 TAG = "v{day:%Y.%m.%d}-planes-readsb-prod-0"
 DAY = 86_400
+WINDOW = 600
 SNAPSHOT_EVERY = 120  # seconds, close to the live producer
 # The first picture is at 00:01, because the positions of the day before are in another file.
 SNAPSHOTS = np.arange(60, DAY, SNAPSHOT_EVERY)
+ATTEMPTS = 3
 
 # The first four values of a position: seconds since the start, latitude, longitude, altitude.
 POSITION = re.compile(rb'\[([\d.]+),(-?[\d.]+),(-?[\d.]+),(-?\d+|"ground"|null)')
@@ -73,75 +73,81 @@ class Download(io.RawIOBase):
         return len(data)
 
 
-def add_aircraft(content: bytes, day_start: int, airborne: dict, on_ground: dict) -> None:
-    """Add one aircraft to the count of each snapshot where it was seen in the last 60 seconds."""
+def last_positions(content: bytes, day_start: int) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    """The snapshots where this aircraft was in the air, and its position in each of them.
+
+    A position is used for 60 seconds, like in the live filter.
+    """
     positions = POSITION.findall(content)
     if not positions:
-        return
+        return np.empty(0, dtype=int), []
     offset = float(START.search(content).group(1)) - day_start
     times = np.array([float(p[0]) for p in positions]) + offset
     last = np.searchsorted(times, SNAPSHOTS, side="right") - 1
-    seen = np.flatnonzero((last >= 0) & (SNAPSHOTS - times[last] <= MAX_POSITION_AGE))
-    for snapshot in seen:
-        _, latitude, longitude, altitude = positions[last[snapshot]]
-        region = region_of(float(latitude), float(longitude))
-        if region:
-            counts = on_ground if altitude == b'"ground"' else airborne
-            counts[region][snapshot] += 1
+    recent = np.flatnonzero((last >= 0) & (SNAPSHOTS - times[last] <= MAX_POSITION_AGE))
+    flying = np.array([i for i in recent if positions[last[i]][3] != b'"ground"'], dtype=int)
+    return flying, [(float(positions[last[i]][1]), float(positions[last[i]][2])) for i in flying]
 
 
-def make_windows(day_start: int, airborne: np.ndarray, on_ground: np.ndarray) -> list[Window]:
-    """The same definition as the live WindowBuilder: averages of the snapshots of each window."""
-    per_window = settings.window_seconds // SNAPSHOT_EVERY
-    total = airborne + on_ground
-    share = np.divide(on_ground, total, out=np.zeros(len(total)), where=total > 0)
-    traffic = airborne.reshape(-1, per_window).mean(axis=1)
-    shares = share.reshape(-1, per_window).mean(axis=1)
-    return [
-        Window(day_start + i * settings.window_seconds, round(float(t), 1), round(float(s), 4), per_window)
-        for i, (t, s) in enumerate(zip(traffic, shares, strict=True))
-    ]
-
-
-def read_day(day: date) -> dict[str, list[Window]]:
-    day_start = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
-    airborne = {region: np.zeros(len(SNAPSHOTS)) for region in FL_REGIONS}
-    on_ground = {region: np.zeros(len(SNAPSHOTS)) for region in FL_REGIONS}
-    aircraft = 0
+def read_aircraft(day: date):
+    """The content of each aircraft file of one day."""
     with tarfile.open(fileobj=io.BufferedReader(Download(day), 1 << 20), mode="r|") as archive:
         for file in archive:
             # A name with "~" is not a real aircraft id, and OpenSky does not have these.
             if "trace_full_" in file.name and "~" not in file.name:
-                content = archive.extractfile(file).read()
-                add_aircraft(gzip.decompress(content), day_start, airborne, on_ground)
-                aircraft += 1
-    log.info("%s: %d aircraft", day, aircraft)
-    return {region: make_windows(day_start, airborne[region], on_ground[region]) for region in FL_REGIONS}
+                yield gzip.decompress(archive.extractfile(file).read())
 
 
-def is_complete(windows: dict[str, list[Window]]) -> bool:
+def count_day(day: date) -> dict[str, np.ndarray]:
+    """Average number of aircraft in the air for each window: per region, and in the whole world."""
+    day_start = midnight(day)
+    counts = {name: np.zeros(len(SNAPSHOTS)) for name in COLUMNS}
+    for content in read_aircraft(day):
+        snapshots, places = last_positions(content, day_start)
+        counts["world"][snapshots] += 1
+        for snapshot, (latitude, longitude) in zip(snapshots, places, strict=True):
+            region = region_of(latitude, longitude, STUDY_REGIONS)
+            if region:
+                counts[region][snapshot] += 1
+    per_window = WINDOW // SNAPSHOT_EVERY
+    return {name: values.reshape(-1, per_window).mean(axis=1) for name, values in counts.items()}
+
+
+def read_day(day: date) -> dict[str, np.ndarray]:
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            return count_day(day)
+        except (requests.RequestException, OSError, tarfile.TarError) as error:
+            log.warning("%s, attempt %d: %s", day, attempt, error)
+            time.sleep(10 * attempt)
+    raise RuntimeError(f"{day} could not be downloaded")
+
+
+def midnight(day: date) -> int:
+    return int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
+
+
+def is_complete(world: np.ndarray) -> bool:
     """False if the world loses half of its aircraft in 10 minutes: the antennas failed, not the airlines."""
-    world = np.sum([[window.traffic for window in region] for region in windows.values()], axis=0)
     return bool(np.all(world[1:] >= world[:-1] / 2))
 
 
 def main(first: date, last: date) -> None:
+    known = read_dataset() if DATASET.exists() else {}
     days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
-    stores = {region: WindowStore(FOLDER, region) for region in FL_REGIONS}
-    known = {datetime.fromtimestamp(start, UTC).date() for start in stores["europe"].windows}
+    missing = [day for day in days if midnight(day) not in known.get("morocco", {})]
     with Pool(2) as pool:
-        missing = [day for day in days if day not in known]
-        for day, windows in zip(missing, pool.imap(read_day, missing), strict=True):
-            if not is_complete(windows):
-                log.warning("%s is skipped: the source is incomplete", day)
-                continue
-            for region, store in stores.items():
-                for window in windows[region]:
-                    store.save(window)
+        for day, counts in zip(missing, pool.imap(read_day, missing), strict=True):
+            if is_complete(counts["world"]):
+                add_rows(midnight(day), counts)
+                log.info("%s: saved", day)
+            else:
+                add_rows(midnight(day), counts, REFUSED_DAYS)
+                log.warning("%s is refused: the source is incomplete", day)
 
 
 if __name__ == "__main__":
     setup_logging()
     if len(sys.argv) != 3:
-        sys.exit("Usage: python -m scripts.import_history FIRST_DAY LAST_DAY (example: 2026-12-01 2026-12-21)")
+        sys.exit("Usage: python -m scripts.import_history FIRST_DAY LAST_DAY (example: 2026-11-01 2026-12-21)")
     main(date.fromisoformat(sys.argv[1]), date.fromisoformat(sys.argv[2]))

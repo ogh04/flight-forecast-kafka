@@ -1,4 +1,4 @@
-"""Everything the dashboard reads from Neo4j."""
+"""Everything the web server reads from Neo4j."""
 
 from neo4j import READ_ACCESS
 

@@ -1,18 +1,14 @@
-"""Honest evaluation: train on the past, test on the future, compare with simple rules.
+"""Honest evaluation: learn from the past, test on the future, compare with simple rules.
 
-python -m src.fl.evaluation.evaluate_models                                                    (live data)
-python -m src.fl.evaluation.evaluate_models datasets/adsb_lol results/evaluation_history.json  (past days)
+python -m src.fl.evaluation.evaluate_models
 
-It replays the federated training on the stored windows. The training period, the "busy" limit
-and the scaling never use the test period. In real life the three files would be in three
-different places. Reading them together is allowed only here, to compare the methods.
+It replays the federated training on the stored windows of the live clients. In real life their files
+are in different places. Reading them together is allowed only here, to compare the methods.
 """
 
 import json
 import logging
-import sys
 from datetime import UTC, datetime
-from pathlib import Path
 
 import numpy as np
 
@@ -20,146 +16,138 @@ from src.common.areas import FL_REGIONS
 from src.common.kafka_io import setup_logging
 from src.config.settings import settings
 from src.fl.model_utils import (
-    Preparation,
-    balanced_accuracy,
+    ADAPT_PULL,
+    ALONE_PULL,
+    ROUND_PULL,
+    Samples,
+    error_percent,
     federated_average,
     make_samples,
     new_model,
-    predict_proba,
+    predict,
     train,
 )
-from src.fl.windows import WindowStore
+from src.fl.windows import Window, WindowStore
 
 log = logging.getLogger("evaluation")
 
-TRAIN_SHARE = 0.7
+DAY = 86_400
 ROUNDS = 30
-MIN_TRAIN = 100
-MIN_TEST = 50
-MIN_PER_CLASS = 10  # with only one class in the test, 100% means nothing
+
+MIN_TRAIN = 288
+MIN_TEST = 144
+
+Windows = dict[int, Window]
 
 
-def split(samples: list, cut: int, gap: int) -> tuple[list, list]:
+def split(samples: Samples, cut: int, gap: int) -> tuple[Samples, Samples]:
     """Train before the cut, test after it.
 
-    The label of a sample is the traffic one hour later, so the last hour before the cut is
-    removed from the training. Otherwise the training would already see the test period.
+    The answer of a sample is the traffic one hour later, so the last hour before the cut is removed
+    from the training. Otherwise the training would already see the test period.
     """
-    return [s for s in samples if s.start + gap < cut], [s for s in samples if s.start >= cut]
+    return samples.where(samples.start + gap < cut), samples.where(samples.start >= cut)
 
 
-def train_federated(clients: dict[str, tuple[np.ndarray, np.ndarray]], rounds: int = ROUNDS):
+def train_federated(clients: dict[str, Samples], rounds: int = ROUNDS) -> tuple[np.ndarray, float]:
     """The same steps as the live system, without Kafka."""
     weights, bias = new_model()
     for _ in range(rounds):
         updates = []
-        for X, y in clients.values():
-            w, b = train(X, y, weights, bias)
-            updates.append({"weights": w, "bias": b, "samples": len(y)})
+        for samples in clients.values():
+            w, b = train(samples, weights, bias, ROUND_PULL)
+            updates.append({"weights": w, "bias": b, "samples": len(samples)})
         weights, bias = federated_average(updates)
     return weights, bias
 
 
-def same_hour_yesterday(samples: list, windows: dict, target_after: int, busy_limit: float) -> np.ndarray:
-    """A strong simple rule: the traffic we predict = the traffic 24 hours before that moment.
-
-    If yesterday is missing we take the day before, up to one week, and then the traffic of now.
-    """
-
-    def guess(sample) -> float:
-        for days in range(1, 8):
-            window = windows.get(sample.start + target_after - days * 86_400)
-            if window:
-                return window.traffic
-        return sample.traffic_now
-
-    return np.array([guess(s) for s in samples]) > busy_limit
+def join(parts: list[Samples]) -> Samples:
+    return Samples(*(np.concatenate([getattr(p, name) for p in parts]) for name in ("start", "X", "now", "later")))
 
 
-def reason_to_refuse(train_samples: list, test_samples: list, y_test: np.ndarray | None) -> str | None:
-    if len(train_samples) < MIN_TRAIN or len(test_samples) < MIN_TEST:
-        return f"not enough data: {len(train_samples)} training and {len(test_samples)} test windows"
-    if y_test is not None and min(y_test.sum(), len(y_test) - y_test.sum()) < MIN_PER_CLASS:
-        return "the test period is almost always busy or almost never busy"
+def usual_change(samples: Samples) -> np.ndarray:
+    """The best simple rule: in the next hour, the traffic changes as it usually does at this time."""
+    return np.expm1(np.log1p(samples.now) + samples.X[:, 0])
+
+
+def same_as_yesterday(samples: Samples, windows: Windows, horizon_seconds: int) -> np.ndarray:
+    """The traffic 24 hours before the moment we predict. If it is unknown: the usual change."""
+    past = [windows.get(int(start) + horizon_seconds - DAY) for start in samples.start]
+    return np.array([w.traffic if w else other for w, other in zip(past, usual_change(samples), strict=True)])
+
+
+def reason_to_refuse(past: Samples, future: Samples) -> str | None:
+    if len(past) < MIN_TRAIN or len(future) < MIN_TEST:
+        return f"not enough data: {len(past)} examples to learn, {len(future)} to test"
     return None
 
 
-def evaluate(all_windows: dict[str, dict]) -> dict:
-    """all_windows: region -> {start: Window}."""
-    seconds, horizon = settings.window_seconds, settings.horizon_windows
-    results: dict[str, dict] = {}
-    prepared: dict[str, tuple] = {}
-
-    samples = {
-        region: [s for s in make_samples(windows, region, seconds, horizon) if s.traffic_later is not None]
-        for region, windows in all_windows.items()
-    }
-    starts = sorted(s.start for region in samples.values() for s in region)
-    cut = starts[int(len(starts) * TRAIN_SHARE)] if starts else 0  # the same date for every region
-
-    for region, region_samples in samples.items():
-        past, future = split(region_samples, cut, horizon * seconds)
-        reason = reason_to_refuse(past, future, None)
-        if reason is None:
-            preparation = Preparation.fit(past)
-            y_test = preparation.y(future)
-            reason = reason_to_refuse(past, future, y_test)
-        if reason:
-            results[region] = {"status": "refused", "reason": reason}
-            continue
-        prepared[region] = (preparation, past, future, y_test)
-
-    if prepared:
-        data = {r: (p.X(past), p.y(past)) for r, (p, past, _, _) in prepared.items()}
-        federated = train_federated(data)
-        everything = np.vstack([X for X, _ in data.values()]), np.concatenate([y for _, y in data.values()])
-        central = train(*everything, *new_model(), epochs=ROUNDS * 20)
-
-    for region, (preparation, past, future, y_test) in prepared.items():
-        X_test = preparation.X(future)
-        alone = train(*data[region], *new_model(), epochs=ROUNDS * 20)
-        usual = float(np.mean(preparation.y(past)) >= 0.5)
-        answers = {
-            "federated": predict_proba(X_test, *federated) >= 0.5,
-            "region_alone": predict_proba(X_test, *alone) >= 0.5,
-            "centralized": predict_proba(X_test, *central) >= 0.5,
-            "rule_same_as_now": np.array([s.traffic_now > preparation.busy_limit for s in future]),
-            "rule_same_hour_yesterday": same_hour_yesterday(
-                future, all_windows[region], horizon * seconds, preparation.busy_limit
-            ),
-            "rule_always_the_same": np.full(len(y_test), usual),
+def compare(
+    past: dict[str, Samples], future: dict[str, Samples], all_windows: dict[str, Windows], gap: int
+) -> dict[str, dict[str, np.ndarray]]:
+    """region -> method -> forecasts for the test period. Every model learns only from `past`."""
+    if not past:
+        return {}
+    shared = train_federated(past)
+    together = train(join(list(past.values())), *new_model(), ALONE_PULL)
+    return {
+        region: {
+            "same_as_now": test.now,
+            "same_as_yesterday": same_as_yesterday(test, all_windows[region], gap),
+            "usual_change": usual_change(test),
+            "alone": predict(test, *train(past[region], *new_model(), ALONE_PULL)),
+            "shared": predict(test, *shared),
+            "adapted": predict(test, *train(past[region], *shared, ADAPT_PULL)),
+            "all_data_together": predict(test, *together),
         }
-        results[region] = {
+        for region, test in future.items()
+    }
+
+
+def evaluate(all_windows: dict[str, Windows], test_from: int | None = None) -> dict:
+    """Error of each method in per cent, for each region. By default the last 30% of the time is the test."""
+    seconds, horizon = settings.window_seconds, settings.horizon_windows
+    gap = horizon * seconds
+    samples = {region: make_samples(windows, seconds, horizon).known() for region, windows in all_windows.items()}
+    if test_from is None:
+        starts = np.sort(np.concatenate([s.start for s in samples.values()]))
+        test_from = int(starts[int(len(starts) * 0.7)]) if len(starts) else 0
+
+    regions, past, future = {}, {}, {}
+    for region, all_samples in samples.items():
+        before, after = split(all_samples, test_from, gap)
+        reason = reason_to_refuse(before, after)
+        if reason:
+            regions[region] = {"status": "refused", "reason": reason}
+        else:
+            past[region], future[region] = before, after
+
+    for region, forecasts in compare(past, future, all_windows, gap).items():
+        test = future[region]
+        regions[region] = {
             "status": "ok",
-            "train_windows": len(past),
-            "test_windows": len(future),
-            "test_busy_share": round(float(y_test.mean()), 3),
-            "busy_limit": round(preparation.busy_limit, 1),
-            "balanced_accuracy": {
-                name: round(balanced_accuracy(y_test, answer.astype(float)), 3) for name, answer in answers.items()
-            },
+            "traffic": round(float(test.now.mean()), 1),
+            "examples": [len(past[region]), len(test)],
+            "error_percent": {name: round(error_percent(test.later, f), 2) for name, f in forecasts.items()},
         }
 
     return {
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "window_seconds": seconds,
-        "horizon_seconds": horizon * seconds,
-        "regions": results,
+        "test_from": datetime.fromtimestamp(test_from, UTC).isoformat(),
+        "horizon_seconds": gap,
+        "regions": regions,
     }
 
 
-def main(data: Path, output: Path) -> None:
-    report = evaluate({region: WindowStore(data, region).windows for region in FL_REGIONS})
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+def main() -> None:
+    report = evaluate({region: WindowStore(settings.data_dir, region).windows for region in FL_REGIONS})
+    settings.results_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.results_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     for region, result in report["regions"].items():
-        log.info("%s: %s", region, result.get("balanced_accuracy") or f"no score, {result['reason']}")
-    log.info("Saved in %s", output)
+        log.info("%s: %s", region, result.get("error_percent") or f"no score, {result['reason']}")
+    log.info("Saved in %s", settings.results_path)
 
 
 if __name__ == "__main__":
     setup_logging()
-    if len(sys.argv) == 3:
-        main(Path(sys.argv[1]), Path(sys.argv[2]))
-    else:
-        main(settings.data_dir, settings.results_path)
+    main()
