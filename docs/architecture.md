@@ -3,8 +3,10 @@
 ## The path of one flight
 
 1. The **producer** asks OpenSky for all the aircraft (`/states/all`). It sends one message per aircraft to
-   `flights.raw`, then one "end of snapshot" marker on each partition.
-2. The **filter** checks each message. Broken messages go to `flights.dead-letter` with the reason. Positions older than
+   `flights.raw`, then one "end of snapshot" marker on each partition. If half of the aircraft disappear between two
+   pictures, the antennas failed: the picture is refused, for one hour at most.
+2. The **filter** checks every field of each message (`src/common/messages.py`). Broken messages go to
+   `flights.dead-letter` with the reason, so the next programs never receive them. Positions older than
    60 seconds are ignored. Good messages go to `flights.filtered`, and a very small version (time, aircraft id, on the
    ground or not) goes to the topic of its region.
 3. **Statistics**, **alerts** and **storage** read `flights.filtered`, each with its own consumer group. The **web server**
@@ -36,7 +38,11 @@ partition looks like a drop in traffic. A snapshot is counted only when the mark
 **What happens after a crash.** Each program commits its offset after the work, not before. So a message can be
 processed twice, but never lost ("at least once"). Every step accepts duplicates: flights are grouped by aircraft id,
 Neo4j uses `MERGE`, windows are saved by start time. A program that keeps an open window in memory commits only up to
-the beginning of that window. A crashed program is replaced after 10 seconds.
+the beginning of that window. A crashed program is replaced after 10 seconds. A half-written line in the file of a client
+is removed at the next start, and its window is read again from Kafka.
+
+**The limit of this promise.** Kafka keeps the flights for 6 hours. A program that is stopped for longer loses the oldest
+ones. The missing windows of a client stay unknown, they never become zero.
 
 **Why the traffic is an average.** The first version counted messages, so asking OpenSky twice as often doubled the
 traffic. The average number of aircraft in the air per snapshot does not depend on that.
@@ -93,7 +99,15 @@ and the adaptation of the shared model to one region. This is close to FedProx (
 
 **A new region** has a short memory: one, two or three days. In the study, the other regions train with the same short
 memory, so their model knows how to work for a beginner. In the live system there is one shared model, trained with the
-normal memory of 7 days.
+normal memory of 7 days. The study measures this way too (`adapted_live`): 8.9% instead of 8.8% after one day.
+
+**The prices** were chosen on November (`python -m scripts.november_choices`). For a region alone, 10 is the best. For the
+adaptation, 100 is the best when a region starts, and costs almost nothing later. The price of the rounds has little
+effect: from 1 to 300, the error of the adapted model moves by less than 0.1 point.
+
+**Why not a stronger model?** We tried gradient boosting, with the same eight inputs. On November it was as good as ours, on
+December 0.3 points better, with all the data in one place. Its trees cannot be averaged. Federated trees exist, but the
+regions must then exchange statistics for every branch of every tree, and we could not explain every line any more.
 
 ## The web page
 

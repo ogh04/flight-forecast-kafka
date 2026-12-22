@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>One hour ahead</title>
-<meta name="claude:search" content="Interactive web page about forecasting air traffic one hour ahead with Kafka and federated learning. An animated world map shows every recorded aircraft of one real day, with day and night, above a forecast chart that can be dragged through time. Below: test results drawn as rows of 100 aircraft, a new-region experiment, a day of broken data and a small Kafka crash simulation.">
+<meta name="claude:search" content="Interactive web page about forecasting air traffic one hour ahead with Kafka and federated learning. An animated world map shows about 54,000 aircraft of one real day, with day and night, above a forecast chart that can be dragged through time. Below: test results drawn as rows of 100 aircraft, a new-region experiment, a day of broken data and a small Kafka crash simulation.">
 <meta name="description" content="An animated map of one real day of flights, and an honest test of a model that forecasts the traffic one hour ahead.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230e2a25'/%3E%3Cpath d='M5 22 14 13' stroke='%23fff' stroke-width='4' stroke-linecap='round'/%3E%3Cpath d='M18 9l9-0' stroke='%23ff5fae' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
@@ -27,7 +27,7 @@
 
 <div id="sky">
   <canvas id="map" role="img" aria-label="World map with one short line for each aircraft in the air. The night side of the Earth is dark. The local hour is written along the top."></canvas>
-  <div id="loading">Loading 174,000 flights</div>
+  <div id="loading">Loading 54,000 aircraft</div>
 </div>
 
 <div class="band instrument">
@@ -57,11 +57,12 @@
   <div class="wide">
     <div class="head">
       <h2>Our model is wrong by 7 planes in 100</h2>
-      <p>It learned on November 2026 and was tested once, on 20 days of December: 51,570 forecasts. Each line below is 100 planes. The ones that turned are the average error.</p>
+      <p>It learned on November 2026 and was tested on 20 days of December: 51,570 forecasts. Each line below is 100 planes. The ones that turned are the average error.</p>
     </div>
     <ol id="hundreds"></ol>
     <div class="under">
-      <p>The hardest opponent is a simple guess: the change that usually happens at this hour. The model does better in <span data-n="test.regions_where_adapted_wins" data-d="0">14</span> of the 18 regions. The difference is small, but it is not luck. After a month of data, a region that learns alone is just as good. So why share?</p>
+      <p>The hardest opponent is a simple guess: the change that usually happens at this hour. The model does better in <span data-n="test.regions_where_adapted_wins" data-d="0">14</span> of the 18 regions. The difference is small, but it is not luck.</p>
+      <p>After a month of data, a region that learns alone is even slightly better. And a bigger model (boosted trees) is wrong by only <span data-n="test.mean.trees_together">6.9</span>%, but it needs the flights of all the regions in one place. So why share? For the regions that start.</p>
       <details>
         <summary>The error in each region</summary>
         <table>
@@ -78,12 +79,12 @@
     <div class="stage">
       <div class="text">
         <h2>One day with help is worth three days alone</h2>
-        <p>Imagine a region that starts to record its flights today. After one day it knows too little to learn alone: the error is <span data-n="new_region.regions.average.alone.0">16.0</span>%. But it can receive the model of the 17 others and adapt it: <b><span data-n="new_region.regions.average.adapted.0">8.8</span>%</b>. A simple guess gives <span data-n="new_region.regions.average.usual_change.0">9.7</span>%.</p>
+        <p>Imagine a region that starts to record its flights today. After one day it has no example to learn from. Alone, it can only repeat the present number: the error is <span data-n="new_region.regions.average.alone.0">16.0</span>%. But it can receive the model of the 17 others: <b><span data-n="new_region.regions.average.adapted.0">8.8</span>%</b>. A simple guess gives <span data-n="new_region.regions.average.usual_change.0">9.7</span>%.</p>
       </div>
       <svg id="learning" role="img" aria-label="Line chart. The error of a new region that learns alone, and with help from the other regions, after 1, 2, 3, 5, 7 and 14 days."></svg>
     </div>
     <div class="below">
-      <p>We played this scene for every region and every test day. After one or two days, help was better in all 18 regions. Alone, a region needs three days to reach <span data-n="new_region.regions.average.alone.2">8.7</span>%. After a week or two, the help makes no difference. The other regions prepared for this: they trained with the same short memory as a beginner.</p>
+      <p>We played this scene for every region and every test day. After one day, help was better than learning alone in all 18 regions, and better than the simple guess in 14. Alone, a region needs three days to reach <span data-n="new_region.regions.average.alone.2">8.7</span>%. After a week or two, the help makes no difference. The other regions prepared for this: they trained with the same short memory as a beginner.</p>
       <label for="learner">Show the error of<select id="learner"></select></label>
     </div>
   </div>
@@ -95,7 +96,7 @@
       <h2>On 18 December the world seemed to lose all its planes</h2>
       <div class="text">
         <p>They were still flying. The antennas that feed the open data stopped. With this day in an earlier test, our first model looked better than every simple guess. Without it, the advantage in America disappeared.</p>
-        <p>Now the program refuses a day when the world loses half of its aircraft in ten minutes. Airlines cannot do that. A broken antenna can.</p>
+        <p>Now the program refuses the data when half of the aircraft of the world disappear in a few minutes. Airlines cannot do that. Broken antennas can.</p>
       </div>
     </div>
     <svg id="broken" role="img" aria-label="Chart of the aircraft seen in the world on 17 and 18 December. On 18 December the number is lower all day and falls to almost zero before midnight."></svg>
@@ -106,8 +107,8 @@
   <div class="wide">
     <h2>Kafka carries every flight, and any program can crash</h2>
     <ol class="route">
-      <li><h3>Collect</h3><p>Every 90 seconds, a producer reads all the aircraft from OpenSky and sends one message per aircraft to Kafka. If OpenSky does not answer, nothing is invented.</p></li>
-      <li><h3>Check</h3><p>A filter removes old positions and puts broken messages aside, with the reason. Statistics, alerts and the Neo4j database read the clean flights.</p></li>
+      <li><h3>Collect</h3><p>Every 90 seconds, a producer reads all the aircraft that OpenSky sees and sends one message per aircraft to Kafka. If OpenSky does not answer, nothing is invented.</p></li>
+      <li><h3>Check</h3><p>A filter checks every field of every message. It removes old positions and puts broken messages aside, with the reason. Statistics, alerts and the Neo4j database read the clean flights.</p></li>
       <li><h3>Learn in each region</h3><p>Each region has its own program and its own disk. It trains on its own traffic and sends nine numbers, never a flight.</p></li>
       <li><h3>Share</h3><p>A server averages the numbers and sends one shared model back. Each region adapts it and publishes a forecast every ten minutes.</p></li>
     </ol>
@@ -134,8 +135,8 @@
 
 <div class="band" style="padding-bottom:clamp(44px,5vw,76px)">
   <div class="wide facts">
-    <p>In the real test, the programs are stopped suddenly at the worst moment. Every region must still have exactly the right number of aircraft.</p>
-    <p>We put <b>27 bugs</b> in the code on purpose, one by one. The <b>90 automatic tests</b> found all of them.</p>
+    <p>In the automatic test, the real programs are stopped suddenly at the worst moment. Every region must still have exactly the right number of aircraft. A small test version of Kafka replaces the server.</p>
+    <p>We put <b>36 bugs</b> in the code on purpose, one by one. The <b>101 automatic tests</b> found all of them.</p>
     <p>A crashed program is replaced after <b>10 seconds</b>. The usual setting of Kafka is 45.</p>
   </div>
 </div>
@@ -144,7 +145,7 @@
   <div class="wide">
     <div class="text">
       <p>Made by <b>Omar Ghilan</b>, Master in Artificial Intelligence and Digital Computing, FST B&eacute;ni Mellal.</p>
-      <p class="quiet">What this page cannot show: the federation is a simulation on one computer, open antennas do not see every aircraft, and one month of test is short. Positions on the map are rounded to about 5 km and have no name.</p>
+      <p class="quiet">What this page cannot show: the federation is a simulation on one computer. The 18 regions were tested on recorded days, the live platform has only 3 large regions and has not run with real servers yet. Open antennas do not see every aircraft, and one month of test is short. Positions on the map are rounded to about 5 km and have no name.</p>
     </div>
     <div>
       <h3>Data and reading</h3>

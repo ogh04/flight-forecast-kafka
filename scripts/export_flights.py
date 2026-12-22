@@ -53,7 +53,7 @@ def encode(first: int, path: list[Place]) -> bytes:
 
 def main(day: date) -> None:
     result = bytearray()
-    flights = 0
+    aircraft = flights = 0
     for content in read_aircraft(day):
         snapshots, positions = last_positions(content, midnight(day))
         places = {
@@ -61,11 +61,13 @@ def main(day: date) -> None:
             for s, (latitude, longitude) in zip(snapshots, positions, strict=True)
             if s % PER_WINDOW == MIDDLE
         }
-        for first, path in cut_flights(places):
+        paths = cut_flights(places)
+        for first, path in paths:
             result += encode(first, path)
-            flights += 1
+        flights += len(paths)
+        aircraft += bool(paths)
     OUTPUT.write_bytes(result)
-    log.info("%d flights, %.1f MB", flights, len(result) / 1e6)
+    log.info("%d aircraft, cut in %d pieces, %.1f MB", aircraft, flights, len(result) / 1e6)
 
 
 if __name__ == "__main__":
