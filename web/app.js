@@ -247,6 +247,7 @@ function drawResults() {
     ["Our shared model", "shared", true],
     ["Shared, then adapted", "adapted", true],
     ["Each region alone", "alone"],
+    ["Bigger model, all flights in one place", "trees_together"],
   ];
   const lines = $("hundreds");
   lines.replaceChildren(...rows.map(([name, key, ours]) => {

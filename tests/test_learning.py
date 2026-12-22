@@ -2,13 +2,15 @@ import numpy as np
 import pytest
 from synthetic import constant, daily_cycle
 
-from scripts.run_study import interval
+from scripts.november_choices import november
+from scripts.run_study import TEST_FROM, interval
 from src.common.areas import FL_REGIONS
 from src.config.settings import settings
 from src.fl.client.local_trainer import FederatedClient
 from src.fl.evaluation.evaluate_models import evaluate, same_as_yesterday, split, train_federated
 from src.fl.evaluation.new_region import one_day
-from src.fl.model_utils import FEATURES, MODEL_VERSION, federated_average, make_samples, train
+from src.fl.evaluation.stronger_model import TOGETHER, forecast_with_trees
+from src.fl.model_utils import FEATURES, MODEL_VERSION, error_percent, federated_average, make_samples, train
 from src.fl.server.model_aggregator import Round, make_model
 from src.fl.windows import Window, WindowStore
 
@@ -227,7 +229,8 @@ def test_the_rule_of_yesterday_looks_exactly_24_hours_before_the_target():
 def test_the_new_region_never_uses_its_older_days():
     windows = {region: daily_cycle(region, days=12) for region in FL_REGIONS}
     day = 10 * 86_400
-    shared = train_federated({r: make_samples(w, 600, 6).known() for r, w in windows.items() if r != "europe"})
+    model = train_federated({r: make_samples(w, 600, 6).known() for r, w in windows.items() if r != "europe"})
+    shared = {"adapted": model}
     changed = {s: w if s >= day - 2 * 86_400 else Window(s, 1.0, 6) for s, w in windows["europe"].items()}
     first, second = (one_day(w, day, 2, shared, 600, 6) for w in (windows["europe"], changed))
     assert all(np.array_equal(first[name], second[name]) for name in first)
@@ -241,3 +244,17 @@ def test_the_interval_knows_when_a_difference_is_luck():
     better = interval(rng.normal(30, 5, real.shape), rng.normal(50, 5, real.shape), real)
     assert same[0] < 0 < same[1]
     assert better[1] < 0
+
+
+def test_the_settings_are_chosen_without_december():
+    windows = november()
+    assert len(windows) == 18
+    assert max(max(w) for w in windows.values()) < TEST_FROM
+
+
+def test_the_stronger_model_learns_and_gives_the_same_answer_twice():
+    samples = make_samples(daily_cycle("europe", days=14, noise=0.03), 600, 6).known()
+    past, test = split(samples, 10 * 86_400, gap=3600)
+    first, second = (forecast_with_trees(past, {"europe": test}, TOGETHER)["europe"] for _ in range(2))
+    assert np.array_equal(first, second)
+    assert error_percent(test.later, first) < error_percent(test.later, test.now) / 2

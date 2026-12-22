@@ -2,7 +2,9 @@
 
 python -m scripts.run_study
 
-All the choices (inputs, prices, rounds) were made on November. December was used once, at the end.
+All the choices were made on November (see november_choices.py), and our model saw December once, at the end.
+The stronger model was added later, when we already knew the December results of our own model. Its settings
+come from November too.
 """
 
 import json
@@ -16,8 +18,9 @@ from src.common.areas import NAMES, STUDY_REGIONS
 from src.common.kafka_io import setup_logging
 from src.config.settings import settings
 from src.fl.evaluation.dataset import DATASET, REFUSED_DAYS, read_dataset
-from src.fl.evaluation.evaluate_models import DAY, compare, split
-from src.fl.evaluation.new_region import DAYS_OF_DATA, METHODS, evaluate_new_regions
+from src.fl.evaluation.evaluate_models import DAY, compare, join, split
+from src.fl.evaluation.new_region import DAYS_OF_DATA, METHODS, evaluate_new_regions, percent
+from src.fl.evaluation.stronger_model import ALONE, TOGETHER, forecast_with_trees
 from src.fl.model_utils import error_percent, make_samples
 
 log = logging.getLogger("study")
@@ -51,6 +54,10 @@ def main() -> None:
     for region, all_samples in samples.items():
         past[region], future[region] = split(all_samples, TEST_FROM, gap)
     forecasts = compare(past, future, windows, gap)
+    trees_together = forecast_with_trees(join(list(past.values())), future, TOGETHER)
+    for region, test in future.items():
+        forecasts[region]["trees_alone"] = forecast_with_trees(past[region], {region: test}, ALONE)[region]
+        forecasts[region]["trees_together"] = trees_together[region]
 
     methods = list(forecasts["morocco"])
     rows, days = [], np.unique(future["morocco"].start // DAY)
@@ -68,15 +75,18 @@ def main() -> None:
 
     log.info("New regions: %d days of test, this takes about a minute", len(days))
     learners = evaluate_new_regions(windows, TEST_FROM, [int(d) * DAY for d in days], seconds, horizon)
-    small = sorted(windows, key=lambda region: np.mean(past[region].now))[: len(windows) // 2]
-    groups = {"average": list(windows), "small": small}
-    new_region = {region: {"name": NAMES[region], **errors} for region, errors in learners.items()}
-    for group, members in groups.items():
-        name = "Average of the 18 regions" if group == "average" else "Average of the 9 smallest regions"
-        new_region[group] = {
-            "name": name,
-            **{m: np.mean([learners[r][m] for r in members], axis=0).round(2).tolist() for m in METHODS},
-        }
+    errors = {m: np.array([percent(learners[d], m) for d in DAYS_OF_DATA]) for m in METHODS}  # days x regions
+    traffic = np.array([np.mean(past[region].now) for region in windows])
+    groups = {
+        "average": ("Average of the 18 regions", np.arange(len(windows))),
+        "small": ("Average of the 9 smallest regions", np.argsort(traffic)[: len(windows) // 2]),
+        **{region: (NAMES[region], np.array([i])) for i, region in enumerate(windows)},
+    }
+    new_region = {
+        group: {"name": name, **{m: errors[m][:, members].mean(axis=1).round(2).tolist() for m in METHODS}}
+        for group, (name, members) in groups.items()
+    }
+    tables = [learners[d] for d in DAYS_OF_DATA]
 
     replay = []
     for region, box in STUDY_REGIONS.items():
@@ -105,9 +115,14 @@ def main() -> None:
             "adapted_minus_usual_change": interval(by_day["adapted"], by_day["usual_change"], by_day["real"]),
             "adapted_minus_alone": interval(by_day["adapted"], by_day["alone"], by_day["real"]),
             "shared_minus_alone": interval(by_day["shared"], by_day["alone"], by_day["real"]),
+            "adapted_minus_trees_together": interval(by_day["adapted"], by_day["trees_together"], by_day["real"]),
             "regions": sorted(rows, key=lambda row: -row["traffic"]),
         },
-        "new_region": {"days": list(DAYS_OF_DATA), "regions": new_region},
+        "new_region": {
+            "days": list(DAYS_OF_DATA),
+            "adapted_minus_usual_change": [interval(t["adapted"], t["usual_change"], t["real"]) for t in tables],
+            "regions": new_region,
+        },
         "replay": {"date": datetime.fromtimestamp(REPLAY_DAY, UTC).date().isoformat(), "regions": replay},
         "broken_day": {
             "normal": [world[BROKEN_DAY - DAY + i * seconds].traffic for i in range(DAY // seconds)],

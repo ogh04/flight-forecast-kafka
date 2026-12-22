@@ -49,13 +49,15 @@ def split(samples: Samples, cut: int, gap: int) -> tuple[Samples, Samples]:
     return samples.where(samples.start + gap < cut), samples.where(samples.start >= cut)
 
 
-def train_federated(clients: dict[str, Samples], rounds: int = ROUNDS) -> tuple[np.ndarray, float]:
+def train_federated(
+    clients: dict[str, Samples], rounds: int = ROUNDS, price: float = ROUND_PULL
+) -> tuple[np.ndarray, float]:
     """The same steps as the live system, without Kafka."""
     weights, bias = new_model()
     for _ in range(rounds):
         updates = []
         for samples in clients.values():
-            w, b = train(samples, weights, bias, ROUND_PULL)
+            w, b = train(samples, weights, bias, price)
             updates.append({"weights": w, "bias": b, "samples": len(samples)})
         weights, bias = federated_average(updates)
     return weights, bias
