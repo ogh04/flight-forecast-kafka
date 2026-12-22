@@ -1,0 +1,88 @@
+"""Check that the real platform works. It only reads: it never sends a fake flight.
+
+docker compose run --rm smoke-test
+"""
+
+import sys
+import time
+
+from confluent_kafka import TopicPartition
+
+from src.common.kafka_io import make_consumer, read_last
+from src.common.topics import ANALYTICS, GLOBAL_MODEL, RAW, TOPICS
+from src.config.settings import settings
+from src.db.neo4j_handler import Neo4jHandler
+from src.db.reader import FlightReader
+
+MAX_AGE = 45 * 60  # seconds
+CONSTRAINTS = {"aircraft_id", "country_name", "event_id", "snapshot_time"}
+
+
+def check_topics() -> str:
+    consumer = make_consumer("smoke-test", [RAW])
+    try:
+        found = {name: len(topic.partitions) for name, topic in consumer.list_topics(timeout=10).topics.items()}
+        expected = {name: partitions for name, (partitions, _) in TOPICS.items()}
+        wrong = {name: found.get(name, 0) for name in expected if found.get(name) != expected[name]}
+        assert not wrong, f"wrong number of partitions: {wrong}"
+        sizes = [consumer.get_watermark_offsets(TopicPartition(RAW, p), timeout=10) for p in range(expected[RAW])]
+    finally:
+        consumer.close()
+    counts = [high - low for low, high in sizes]
+    assert all(counts), f"a partition of {RAW} is empty: {counts}"
+    return f"{len(expected)} topics, messages in {RAW} per partition: {counts}"
+
+
+def check_statistics() -> str:
+    (summary,) = read_last(ANALYTICS, 1) or [None]
+    assert summary, "no statistics yet, wait for the first snapshot"
+    age = time.time() - summary["time"]
+    assert age < MAX_AGE, f"the last snapshot is {age / 60:.0f} minutes old"
+    return f"{summary['airborne']} aircraft in the air, {age / 60:.0f} minutes ago"
+
+
+def check_database(reader: FlightReader) -> str:
+    """Kafka and Neo4j must agree on the number of aircraft in the last snapshot."""
+    names = {row["name"] for row in reader.read("SHOW CONSTRAINTS YIELD name")}
+    assert names >= CONSTRAINTS, f"missing constraints: {CONSTRAINTS - names}"
+    for _ in range(12):  # the storage may be a few seconds behind
+        (summary,) = read_last(ANALYTICS, 1)
+        expected = summary["airborne"] + summary["on_ground"]
+        stored = len(reader.aircraft_now(summary["time"]))
+        if stored == expected:
+            break
+        time.sleep(5)
+    assert stored == expected, f"{expected} aircraft in Kafka but {stored} in Neo4j"
+    return f"{stored} aircraft, the same number as in Kafka"
+
+
+def check_learning() -> str:
+    (model,) = read_last(GLOBAL_MODEL, 1) or [None]
+    assert model, "no global model, is the aggregator running?"
+    if model["round"] == 0:
+        hours = (settings.min_train_samples + settings.horizon_windows) * settings.window_seconds / 3600
+        return f"round 0, normal during the first {hours:.0f} hours"
+    return f"round {model['round']}, clients: {model['clients']}"
+
+
+def main() -> int:
+    database = Neo4jHandler()
+    checks = {
+        "Kafka topics": check_topics,
+        "Statistics": check_statistics,
+        "Neo4j": lambda: check_database(FlightReader(database.driver)),
+        "Federated learning": check_learning,
+    }
+    failed = 0
+    for name, check in checks.items():
+        try:
+            print(f"OK      {name}: {check()}")
+        except Exception as error:
+            failed += 1
+            print(f"FAILED  {name}: {error}")
+    database.close()
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
