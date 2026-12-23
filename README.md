@@ -3,8 +3,8 @@
 How many planes will be in the sky in one hour? This platform follows every aircraft in real time with **Apache Kafka**,
 and regions of the world train one **federated** model together without sharing their flights.
 
-University project (Big Data module, 2025/2026) by **Omar Ghilan**.
-Second version, December 2026. See [what changed](#what-changed-in-version-2).
+Version 1 was a two-person university project (Big Data module, May 2026). Version 2, this one, is by **Omar Ghilan**
+(December 2026). See [what changed](#what-changed-in-version-2).
 
 ![The web page: about 54,000 aircraft of 17 December 2026, with day and night](docs/page.jpg)
 
