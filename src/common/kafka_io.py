@@ -15,6 +15,7 @@ log = logging.getLogger("kafka")
 
 def setup_logging() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("neo4j.notifications").setLevel(logging.WARNING)  # it says "already exists" at every start
 
 
 def stop_on_signal() -> threading.Event:

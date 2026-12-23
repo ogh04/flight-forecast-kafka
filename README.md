@@ -122,6 +122,12 @@ worst moment, and then checks that each region has exactly the right number of a
 computer it uses the small test version of Kafka that is inside the client library. The file for GitHub Actions repeats it
 with a real Kafka and a real Neo4j.
 
+**First run with the real servers** (23 December 2026, on a laptop): 10,592 aircraft arrived from OpenSky while the filter,
+the statistics, the storage and one client were dead. The filter was killed a second time in the middle of its work. After
+the restart, the 9,492 aircraft with a recent position were all there, in Kafka and in Neo4j. This run also showed three
+problems that the tests had not seen: false alerts from a sensor that sends 0 m, a clock that was one hour late, and a
+wrong label on the live page. They are corrected, and each one has a test or a check.
+
 Can the tests see a bug? `python -m scripts.check_the_tests` puts 39 bugs in a copy of the code, one by one. The tests see
 all of them.
 
@@ -140,8 +146,8 @@ all of them.
 
 ## Limits
 
-- Version 2 has **not run yet** with its real servers together (Kafka, Neo4j, OpenSky). Its tests use a small test version
-  of Kafka. `smoke-test` is ready to check the first run.
+- The live platform ran for the first time on 23 December 2026, for some minutes. It needs about 33 hours to make its first
+  forecast, so the live forecasts are **not measured yet**. All the results above come from the study.
 - The study uses recorded days. The live platform follows 3 large regions, not 18.
 - The federation is a **simulation**: all the flights pass through one Kafka server before they are split by region.
   In a real project each region would have its own server. There is no differential privacy or secure aggregation.
