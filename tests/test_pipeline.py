@@ -154,7 +154,8 @@ def test_nothing_is_lost_or_counted_twice(tmp_path, server):
 
         for snapshot, _ in snapshots[181:]:
             publish(snapshot, producer)
-        wait_for(lambda: len(kafka_io.read_last(ANALYTICS, 500)) >= 200)
+        # Count the different times: after a crash, some statistics come twice.
+        wait_for(lambda: len({s["time"] for s in kafka_io.read_last(ANALYTICS, 500)}) >= 200)
 
         # Every window, in every region, has exactly the true number of aircraft.
         # The last window is still open, so it is not in the files yet.
