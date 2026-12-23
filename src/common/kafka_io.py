@@ -4,9 +4,10 @@ import json
 import logging
 import signal
 import threading
+import time
 from collections.abc import Iterator
 
-from confluent_kafka import OFFSET_BEGINNING, OFFSET_END, Consumer, KafkaException, Producer, TopicPartition
+from confluent_kafka import OFFSET_BEGINNING, OFFSET_END, Consumer, KafkaError, KafkaException, Producer, TopicPartition
 
 from src.config.settings import settings
 
@@ -154,11 +155,27 @@ class TopicReader:
         self._consumer.close()
 
 
+# Kafka answers this for a moment after a topic is created or after a server restarts.
+NOT_READY = {KafkaError.NOT_LEADER_FOR_PARTITION, KafkaError.LEADER_NOT_AVAILABLE, KafkaError.UNKNOWN_TOPIC_OR_PART}
+
+
+def _first_and_next(consumer: Consumer, partition: TopicPartition, tries: int = 10) -> tuple[int, int]:
+    """The position of the oldest message, and of the next one to come. It waits if Kafka is not ready."""
+    while True:
+        tries -= 1
+        try:
+            return consumer.get_watermark_offsets(partition, timeout=10)
+        except KafkaException as error:
+            if error.args[0].code() not in NOT_READY or tries == 0:
+                raise
+            time.sleep(1)
+
+
 def read_last(topic: str, count: int, partition: int = 0) -> list[dict]:
     """The last messages of one partition, oldest first."""
     consumer = _consumer_without_group()
     try:
-        low, high = consumer.get_watermark_offsets(TopicPartition(topic, partition), timeout=10)
+        low, high = _first_and_next(consumer, TopicPartition(topic, partition))
         available = min(count, high - low)
         if available == 0:
             return []
