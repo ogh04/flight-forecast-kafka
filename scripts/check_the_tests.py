@@ -195,6 +195,24 @@ BUGS = [
         "False",
     ),
     Bug("the settings are chosen with December", "scripts/november_choices.py", "if start < END", "if start"),
+    Bug(
+        "a sensor without altitude gives an alert",
+        "src/consumers/alert_consumer.py",
+        "if altitude and velocity is not None",
+        "if altitude is not None and velocity is not None",
+    ),
+    Bug(
+        "a picture from the future is accepted",
+        "scripts/smoke_test.py",
+        "assert age > -CLOCK_ERROR",
+        "assert age > -9e9",
+    ),
+    Bug(
+        "the smoke test does not see a lost flight",
+        "scripts/smoke_test.py",
+        "return len(good), good -",
+        "return len(good), set() and good -",
+    ),
 ]
 
 

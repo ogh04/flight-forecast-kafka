@@ -153,16 +153,16 @@ class TopicReader:
         self._consumer.close()
 
 
-def read_last(topic: str, count: int) -> list[dict]:
-    """The last messages of a one-partition topic, oldest first."""
+def read_last(topic: str, count: int, partition: int = 0) -> list[dict]:
+    """The last messages of one partition, oldest first."""
     consumer = _consumer_without_group()
     try:
-        low, high = consumer.get_watermark_offsets(TopicPartition(topic, 0), timeout=10)
+        low, high = consumer.get_watermark_offsets(TopicPartition(topic, partition), timeout=10)
         available = min(count, high - low)
         if available == 0:
             return []
-        consumer.assign([TopicPartition(topic, 0, high - available)])
-        return _values(poll_batch(consumer, size=available, timeout=3.0))
+        consumer.assign([TopicPartition(topic, partition, high - available)])
+        return _values(poll_batch(consumer, size=available, timeout=3.0 + available / 1000))
     finally:
         consumer.close()
 

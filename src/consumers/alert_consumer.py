@@ -30,7 +30,8 @@ def detect(flight: dict) -> list[tuple[str, str, str]]:
     vertical_rate = flight.get("vertical_rate")
     if vertical_rate is not None and vertical_rate <= FAST_DESCENT:
         found.append(("FAST_DESCENT", "MEDIUM", f"Descending at {vertical_rate:.0f} m/s"))
-    if altitude is not None and velocity is not None and altitude < LOW_ALTITUDE and velocity > LOW_AND_FAST:
+    # Some sensors send exactly 0 m when they do not know the altitude, even at 660 km/h.
+    if altitude and velocity is not None and altitude < LOW_ALTITUDE and velocity > LOW_AND_FAST:
         found.append(("LOW_AND_FAST", "MEDIUM", f"{velocity:.0f} km/h at {altitude:.0f} m"))
     return found
 

@@ -183,6 +183,7 @@ def test_nothing_is_lost_or_counted_twice(tmp_path, server):
         assert dict(broken.headers())["error"] == b"not a JSON object"
 
         assert "11 topics" in smoke_test.check_topics()
+        assert "all there" in smoke_test.check_nothing_lost()
         assert "clients" in smoke_test.check_learning()
 
         assert set(pipeline.stop_all().values()) == {0}  # everybody stops cleanly

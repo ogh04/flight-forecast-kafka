@@ -112,7 +112,8 @@ function render() {
   chart.modelDot.style.display = hasNext ? "" : "none";
   if (hasNext) { chart.modelDot.setAttribute("cx", end); chart.modelDot.setAttribute("cy", chart.y(next)); }
 
-  const minute = live ? (Date.now() / 6e4) % 1440 : state.minute;
+  const minute = live ? (liveNow() / 6e4) % 1440 : state.minute;
+  $("now-label").textContent = live && !state.region ? "In our 3 regions now" : "In the air now";
   $("clock").textContent = clock(minute);
   $("count-now").textContent = now == null ? "\u2013" : number(now);
   $("count-next").textContent = hasNext ? number(next) : "\u2013";
@@ -126,8 +127,8 @@ function render() {
 
 function drawMap() {
   if (state.mode === "live") {
-    const { aircraft, received } = state.live, seconds = Math.min(600, (Date.now() - received) / 1000);
-    map.draw(sunAt(new Date()), plane => {
+    const { aircraft, received } = state.live, seconds = Math.min(600, (liveNow() - received) / 1000);
+    map.draw(sunAt(new Date(liveNow())), plane => {
       for (const [lat, lon, heading, speed] of aircraft) { // speed in km/h: continue in a straight line
         const move = s => {
           const km = speed / 3600 * s, a = heading * Math.PI / 180, la = lat + km * Math.cos(a) / 111.2;
@@ -202,9 +203,13 @@ $("map").addEventListener("click", event => {
 
 // ---------------------------------------------------------------- live mode
 
+const liveNow = () => Date.now() + state.live.late;
+
 async function refreshLive() {
   const live = await json("api/live");
   live.received = live.time * 1000;
+  // The data cannot come from the future: if it does, the clock of this computer is late.
+  live.late = Math.max(0, live.received - Date.now());
   state.live = live;
 }
 function setMode(mode) {

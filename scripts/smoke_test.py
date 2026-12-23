@@ -9,12 +9,16 @@ import time
 from confluent_kafka import TopicPartition
 
 from src.common.kafka_io import make_consumer, read_last
-from src.common.topics import ANALYTICS, DEAD_LETTER, GLOBAL_MODEL, RAW, TOPICS
+from src.common.messages import find_error
+from src.common.topics import ANALYTICS, DEAD_LETTER, FILTERED, GLOBAL_MODEL, RAW, TOPICS
 from src.config.settings import settings
+from src.consumers.filter_consumer import is_usable
 from src.db.neo4j_handler import Neo4jHandler
 from src.db.reader import FlightReader
 
 MAX_AGE = 45 * 60  # seconds
+TAIL = 12_000  # messages of one partition, about three snapshots
+CLOCK_ERROR = 5 * 60  # a small difference between our clock and the clock of OpenSky is normal
 CONSTRAINTS = {"aircraft_id", "country_name", "event_id", "snapshot_time"}
 
 
@@ -43,10 +47,31 @@ def check_topics() -> str:
     return f"{len(expected)} topics, messages in {RAW} per partition: {counts}, broken messages: {dead}"
 
 
+def lost_flights(raw: list[dict], filtered: list[dict], snapshot_time: int) -> tuple[int, set[str]]:
+    """How many flights of this snapshot were good, and which ones never came out of the filter."""
+    good = {
+        m["flight_id"]
+        for m in raw
+        if m.get("snapshot_time") == snapshot_time and not find_error(m) and m["type"] == "flight" and is_usable(m)
+    }
+    return len(good), good - {m["flight_id"] for m in filtered if m["type"] == "flight"}
+
+
+def check_nothing_lost() -> str:
+    """Take the last finished snapshot again from the raw topic, and look for each flight after the filter."""
+    tails = [(read_last(RAW, TAIL, p), read_last(FILTERED, TAIL, p)) for p in range(TOPICS[RAW][0])]
+    finished = [max(m["snapshot_time"] for m in out if m["type"] == "snapshot_end") for _, out in tails]
+    results = [lost_flights(raw, out, min(finished)) for raw, out in tails]
+    lost = set().union(*(missing for _, missing in results))
+    assert not lost, f"{len(lost)} flights are lost, for example {sorted(lost)[:3]}"
+    return f"the {sum(count for count, _ in results)} good flights of the last snapshot are all there"
+
+
 def check_statistics() -> str:
     (summary,) = read_last(ANALYTICS, 1) or [None]
     assert summary, "no statistics yet, wait for the first snapshot"
     age = time.time() - summary["time"]
+    assert age > -CLOCK_ERROR, f"the last snapshot is {-age / 60:.0f} minutes in the future, is this clock right?"
     assert age < MAX_AGE, f"the last snapshot is {age / 60:.0f} minutes old"
     return f"{summary['airborne']} aircraft in the air, {age / 60:.0f} minutes ago"
 
@@ -80,6 +105,7 @@ def main() -> int:
     database = Neo4jHandler()
     checks = {
         "Kafka topics": check_topics,
+        "Filter": check_nothing_lost,
         "Statistics": check_statistics,
         "Neo4j": lambda: check_database(FlightReader(database.driver)),
         "Federated learning": check_learning,

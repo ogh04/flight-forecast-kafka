@@ -28,6 +28,11 @@ def test_emergency_code(snapshot):
     assert (kind, severity) == ("EMERGENCY_CODE", "HIGH")
 
 
+def test_exactly_zero_metres_at_full_speed_is_a_sensor_without_data(snapshot):
+    """Seen in the first real run: two aircraft "at 0 m" and 667 km/h."""
+    assert detect(snapshot.flights[0] | {"altitude": 0.0, "velocity": 667, "on_ground": False}) == []
+
+
 def test_fast_descent_and_low_and_fast(snapshot):
     flight = snapshot.flights[0]
     assert detect(flight | {"vertical_rate": -40})[0][0] == "FAST_DESCENT"

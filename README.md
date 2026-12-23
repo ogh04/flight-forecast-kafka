@@ -122,7 +122,7 @@ worst moment, and then checks that each region has exactly the right number of a
 computer it uses the small test version of Kafka that is inside the client library. The file for GitHub Actions repeats it
 with a real Kafka and a real Neo4j.
 
-Can the tests see a bug? `python -m scripts.check_the_tests` puts 36 bugs in a copy of the code, one by one. The tests see
+Can the tests see a bug? `python -m scripts.check_the_tests` puts 39 bugs in a copy of the code, one by one. The tests see
 all of them.
 
 ## What changed in version 2
