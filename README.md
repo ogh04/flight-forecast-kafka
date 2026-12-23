@@ -6,6 +6,8 @@ and regions of the world train one **federated** model together without sharing 
 Version 1 was a two-person university project (Big Data module, May 2026). Version 2, this one, is by **Omar Ghilan**
 (December 2026). See [what changed](#what-changed-in-version-2).
 
+**[Open the map of one real day](https://ogh04.github.io/one-hour-ahead/)**: 54,000 aircraft, the forecasts and the results.
+
 ![The web page: about 54,000 aircraft of 17 December 2026, with day and night](docs/page.jpg)
 
 ## Results
